@@ -168,24 +168,39 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
 
   const createThread = useCallback(async (name: string): Promise<Thread> => {
     const created = await api<Thread>('/threads', 'POST', {name: name.trim()})
-    await loadThreads()
+    setThreads(prev => {
+      const next = prev.some(t => t.id === created.id) ? prev.map(t => t.id === created.id ? created : t) : [...prev, created]
+      void writeMeta('threads:' + session.id, next).catch(() => {})
+      return next
+    })
     setActiveThread(created.id)
+    void loadThreads()
     return created
-  }, [loadThreads, setActiveThread])
+  }, [loadThreads, session.id, setActiveThread])
 
   const renameThread = useCallback(async (threadId: string, name: string): Promise<Thread> => {
     const updated = await api<Thread>('/threads/' + encodeURIComponent(threadId), 'PATCH', {name: name.trim()})
-    await loadThreads()
+    setThreads(prev => {
+      const next = prev.map(t => t.id === threadId ? updated : t)
+      void writeMeta('threads:' + session.id, next).catch(() => {})
+      return next
+    })
+    void loadThreads()
     return updated
-  }, [loadThreads])
+  }, [loadThreads, session.id])
 
   const deleteThread = useCallback(async (threadId: string): Promise<void> => {
     await api('/threads/' + encodeURIComponent(threadId), 'DELETE')
-    await loadThreads()
+    setThreads(prev => {
+      const next = prev.filter(t => t.id !== threadId)
+      void writeMeta('threads:' + session.id, next).catch(() => {})
+      return next
+    })
     if (activeThreadRef.current === threadId) {
       setActiveThread(TEMP_THREAD_ID)
     }
-  }, [loadThreads, setActiveThread])
+    void loadThreads()
+  }, [loadThreads, session.id, setActiveThread])
 
   useEffect(() => {
     void readMeta<Thread[]>('threads:' + session.id).then(saved => {

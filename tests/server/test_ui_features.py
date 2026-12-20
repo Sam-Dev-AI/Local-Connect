@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -140,7 +141,7 @@ def test_ui_photo_links_outbox_status_and_lazy_chunks(ui_server):
         )
         preview_btn = phone.get_by_role("button", name="Preview portrait-test.png")
         expect(preview_btn).to_be_visible(timeout=15_000)
-        expect(preview_btn).to_have_class("preview has-dims")
+        expect(preview_btn).to_have_class(re.compile(r"\bpreview\b.*\bhas-dims\b"))
         # Photo bubble should have no filename footer row
         expect(phone.locator(".message-item.has-preview .attachment-file-row")).to_have_count(0)
         preview_btn.tap()
@@ -162,7 +163,32 @@ def test_ui_photo_links_outbox_status_and_lazy_chunks(ui_server):
         expect(host.get_by_text("Queued while offline", exact=True)).to_be_visible(timeout=15_000)
         expect(phone.get_by_label("Waiting to send")).to_have_count(0, timeout=10_000)
 
-        # 4. Lazy-loaded Library chunk
+        # 4. Mobile Chats drawer UI + create/rename/delete + multi-select attach sheet
+        phone.get_by_role("button", name="Switch chat, current: Temp").tap()
+        drawer = phone.get_by_role("dialog", name="Chats")
+        expect(drawer).to_be_visible(timeout=5_000)
+        name_input = drawer.get_by_role("textbox", name="Chat name")
+        expect(name_input).to_have_attribute("placeholder", "Chat name")
+        expect(drawer.locator(".thread-footer-note")).to_have_count(0)
+        name_input.fill("Private")
+        drawer.get_by_role("button", name="New", exact=True).tap()
+        expect(phone.get_by_role("heading", name="Private", exact=True)).to_be_visible(timeout=10_000)
+        phone.get_by_role("button", name="Switch chat, current: Private").tap()
+        expect(drawer).to_be_visible(timeout=5_000)
+        drawer.get_by_role("button", name="Options for Private").tap()
+        phone.get_by_role("button", name="Rename chat").tap()
+        drawer.get_by_role("textbox", name="Rename Private").fill("Vault")
+        drawer.get_by_role("button", name="Save chat name").tap()
+        expect(drawer.get_by_text("Vault", exact=True)).to_be_visible(timeout=10_000)
+        drawer.get_by_role("button", name="Options for Vault").tap()
+        phone.get_by_role("button", name="Delete chat").tap()
+        confirm = phone.get_by_role("dialog", name="Delete chat")
+        expect(confirm).to_be_visible(timeout=5_000)
+        confirm.get_by_role("button", name="Delete chat", exact=True).tap()
+        expect(phone.get_by_role("heading", name="Temp", exact=True)).to_be_visible(timeout=10_000)
+        drawer.get_by_role("button", name="Close chats").tap()
+
+        # 5. Lazy-loaded Library chunk
         phone.get_by_role("button", name="Library", exact=True).tap()
         expect(phone.get_by_text("portrait-test.png", exact=True)).to_be_visible(timeout=15_000)
 

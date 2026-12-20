@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from 'react'
+import {useCallback, useEffect, useMemo, useRef, useState, type PointerEvent} from 'react'
 import {AnimatePresence, motion} from 'framer-motion'
 import gsap from 'gsap'
 import {useGSAP} from '@gsap/react'
@@ -55,7 +55,7 @@ function queryNative(kind: Tab): Promise<NativeEntry[]> {
   return new Promise(resolve => {
     const reqId = crypto.randomUUID()
     pendingMedia.set(reqId, resolve)
-    fn.call(bridge, reqId, kind === 'gallery' ? 30 : 25)
+    fn.call(bridge, reqId, kind === 'gallery' ? 40 : 30)
   })
 }
 
@@ -99,6 +99,15 @@ export function AttachSheet({
   const [selectedShared, setSelectedShared] = useState<Map<string, NonNullable<Message['attachment']>>>(() => new Map())
   const hasNative = Boolean((window as BridgeWindow).LocalTransferHost?.listRecentMedia)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const holdRef = useRef<{timer: number; x: number; y: number; key: string} | null>(null)
+  const longPressedRef = useRef<string | null>(null)
+
+  const cancelHold = useCallback(() => {
+    if (holdRef.current) window.clearTimeout(holdRef.current.timer)
+    holdRef.current = null
+  }, [])
+
+  useEffect(() => cancelHold, [cancelHold])
 
   useGSAP(() => {
     if (loading || !bodyRef.current) return
@@ -110,8 +119,8 @@ export function AttachSheet({
         opacity: 0,
         y: 8,
         scale: 0.96,
-        duration: 0.22,
-        stagger: {each: 0.02, from: 'start'},
+        duration: 0.2,
+        stagger: {each: 0.015, from: 'start'},
         ease: 'power2.out',
         clearProps: 'transform,opacity',
       })
@@ -121,13 +130,21 @@ export function AttachSheet({
   useEffect(() => {
     if (!hasNative) return
     let active = true
-    setLoading(true)
-    void queryNative(tab).then(items => {
-      if (active) setNativeItems(items)
-    }).finally(() => {
-      if (active) setLoading(false)
-    })
-    return () => { active = false }
+    const load = () => {
+      setLoading(true)
+      void queryNative(tab).then(items => {
+        if (active) setNativeItems(items)
+      }).finally(() => {
+        if (active) setLoading(false)
+      })
+    }
+    load()
+    const onPerms = () => load()
+    window.addEventListener('lt:permissions-granted', onPerms)
+    return () => {
+      active = false
+      window.removeEventListener('lt:permissions-granted', onPerms)
+    }
   }, [hasNative, tab])
 
   const recentShared = useMemo(() => {
@@ -136,7 +153,7 @@ export function AttachSheet({
     for (let i = messages.length - 1; i >= 0; i--) {
       const att = messages[i]?.attachment
       if (!att || messages[i].deleted_at || seen.has(att.id)) continue
-      const isMedia = att.kind === 'image' || att.kind === 'video'
+      const isMedia = att.kind === 'image' || att.kind === 'video' || att.kind === 'photo'
       if ((tab === 'gallery' && isMedia) || (tab === 'docs' && !isMedia)) {
         seen.add(att.id)
         list.push(att)
@@ -146,14 +163,66 @@ export function AttachSheet({
     return list
   }, [messages, tab])
 
+  const nativeOrder = useMemo(() => {
+    const map = new Map<string, number>()
+    let idx = 1
+    for (const key of selectedNative.keys()) map.set(key, idx++)
+    return map
+  }, [selectedNative])
+
+  const sharedOrder = useMemo(() => {
+    const map = new Map<string, number>()
+    let idx = 1
+    for (const key of selectedShared.keys()) map.set(key, idx++)
+    return map
+  }, [selectedShared])
+
+  const pickedCount = hasNative ? selectedNative.size : selectedShared.size
+  const isSelecting = multi || pickedCount > 0
+
+  function toggleNative(entry: NativeEntry) {
+    setSelectedNative(prev => {
+      const next = new Map(prev)
+      if (next.has(entry.uri)) next.delete(entry.uri)
+      else next.set(entry.uri, entry)
+      return next
+    })
+  }
+
+  function toggleShared(att: NonNullable<Message['attachment']>) {
+    setSelectedShared(prev => {
+      const next = new Map(prev)
+      if (next.has(att.id)) next.delete(att.id)
+      else next.set(att.id, att)
+      return next
+    })
+  }
+
+  function startHold(event: PointerEvent<HTMLElement>, key: string, onSelect: () => void) {
+    if (event.pointerType !== 'touch' || !event.isPrimary) return
+    cancelHold()
+    const timer = window.setTimeout(() => {
+      longPressedRef.current = key
+      setMulti(true)
+      onSelect()
+    }, 380)
+    holdRef.current = {timer, x: event.clientX, y: event.clientY, key}
+  }
+
+  function moveHold(event: PointerEvent<HTMLElement>) {
+    if (!holdRef.current) return
+    if (Math.hypot(event.clientX - holdRef.current.x, event.clientY - holdRef.current.y) > 10) {
+      cancelHold()
+    }
+  }
+
   async function pickNative(entry: NativeEntry) {
-    if (multi) {
-      setSelectedNative(prev => {
-        const next = new Map(prev)
-        if (next.has(entry.uri)) next.delete(entry.uri)
-        else next.set(entry.uri, entry)
-        return next
-      })
+    if (longPressedRef.current === entry.uri) {
+      longPressedRef.current = null
+      return
+    }
+    if (isSelecting) {
+      toggleNative(entry)
       return
     }
     if (sendingUri) return
@@ -176,13 +245,12 @@ export function AttachSheet({
   }
 
   async function pickShared(att: NonNullable<Message['attachment']>) {
-    if (multi) {
-      setSelectedShared(prev => {
-        const next = new Map(prev)
-        if (next.has(att.id)) next.delete(att.id)
-        else next.set(att.id, att)
-        return next
-      })
+    if (longPressedRef.current === att.id) {
+      longPressedRef.current = null
+      return
+    }
+    if (isSelecting) {
+      toggleShared(att)
       return
     }
     if (sendingUri) return
@@ -205,7 +273,11 @@ export function AttachSheet({
     }
   }
 
-  const pickedCount = hasNative ? selectedNative.size : selectedShared.size
+  function clearSelection() {
+    setSelectedNative(new Map())
+    setSelectedShared(new Map())
+    setMulti(false)
+  }
 
   async function sendSelected() {
     if (!pickedCount || sendingUri) return
@@ -259,13 +331,12 @@ export function AttachSheet({
         <button type="button" onClick={() => { onClose(); onBrowse() }}>
           <FolderOpen size={15}/> Browse
         </button>
-        <button type="button" className={'attach-multi' + (multi ? ' active' : '')} aria-pressed={multi}
+        <button type="button" className={'attach-multi' + (isSelecting ? ' active' : '')} aria-pressed={isSelecting}
           onClick={() => {
-            setMulti(value => !value)
-            setSelectedNative(new Map())
-            setSelectedShared(new Map())
+            if (isSelecting) clearSelection()
+            else setMulti(true)
           }}>
-          <CheckSquare size={15}/> Select
+          <CheckSquare size={15}/> {pickedCount > 0 ? pickedCount : 'Select'}
         </button>
         <button type="button" className="icon-button attach-close" aria-label="Close attachments" onClick={onClose}>
           <X size={16}/>
@@ -283,27 +354,62 @@ export function AttachSheet({
           ) : tab === 'gallery' ? (
             <div className="attach-grid">
               {nativeItems.map(item => {
-                const picked = selectedNative.has(item.uri)
+                const order = nativeOrder.get(item.uri)
+                const picked = order !== undefined
                 return (
-                  <button key={item.uri} type="button" className={'attach-thumb' + (picked ? ' picked' : '')}
-                    disabled={!!sendingUri} onClick={() => void pickNative(item)} title={item.name}>
-                    {item.thumb ? <img src={item.thumb} alt={item.name} decoding="async"/> : <Images size={22}/>}
-                    {multi && <span className={'attach-badge' + (picked ? ' checked' : '')} aria-hidden="true">{picked && <Check size={12}/>}</span>}
-                  </button>
+                  <div key={item.uri} className={'attach-thumb-wrap' + (picked ? ' picked' : '')}>
+                    <button type="button" className={'attach-thumb' + (picked ? ' picked' : '')}
+                      disabled={!!sendingUri}
+                      onPointerDown={e => startHold(e, item.uri, () => toggleNative(item))}
+                      onPointerMove={moveHold}
+                      onPointerUp={cancelHold}
+                      onPointerCancel={cancelHold}
+                      onClick={() => void pickNative(item)}
+                      title={item.name}>
+                      {item.thumb ? <img src={item.thumb} alt={item.name} decoding="async"/> : <Images size={22}/>}
+                    </button>
+                    <button type="button"
+                      className={'attach-badge' + (picked ? ' checked' : '')}
+                      aria-label={(picked ? 'Deselect ' : 'Select ') + item.name}
+                      aria-pressed={picked}
+                      onClick={e => {
+                        e.stopPropagation()
+                        toggleNative(item)
+                      }}>
+                      {picked ? order : null}
+                    </button>
+                  </div>
                 )
               })}
             </div>
           ) : (
             <div className="attach-docs">
               {nativeItems.map(item => {
-                const picked = selectedNative.has(item.uri)
+                const order = nativeOrder.get(item.uri)
+                const picked = order !== undefined
                 return (
-                  <button key={item.uri} type="button" className={'attach-doc' + (picked ? ' picked' : '')}
-                    disabled={!!sendingUri} onClick={() => void pickNative(item)}>
-                    <FileText size={18}/>
-                    <span><strong>{item.name}</strong><small>{sizeLabel(item.size)}</small></span>
-                    {multi && <span className={'attach-badge inline' + (picked ? ' checked' : '')} aria-hidden="true">{picked && <Check size={12}/>}</span>}
-                  </button>
+                  <div key={item.uri} className={'attach-doc-wrap' + (picked ? ' picked' : '')}>
+                    <button type="button" className={'attach-doc' + (picked ? ' picked' : '')}
+                      disabled={!!sendingUri}
+                      onPointerDown={e => startHold(e, item.uri, () => toggleNative(item))}
+                      onPointerMove={moveHold}
+                      onPointerUp={cancelHold}
+                      onPointerCancel={cancelHold}
+                      onClick={() => void pickNative(item)}>
+                      <FileText size={18}/>
+                      <span><strong>{item.name}</strong><small>{sizeLabel(item.size)}</small></span>
+                    </button>
+                    <button type="button"
+                      className={'attach-badge inline' + (picked ? ' checked' : '')}
+                      aria-label={(picked ? 'Deselect ' : 'Select ') + item.name}
+                      aria-pressed={picked}
+                      onClick={e => {
+                        e.stopPropagation()
+                        toggleNative(item)
+                      }}>
+                      {picked ? order : <Check size={11} className="attach-badge-hint"/>}
+                    </button>
+                  </div>
                 )
               })}
             </div>
@@ -316,39 +422,75 @@ export function AttachSheet({
         ) : tab === 'gallery' ? (
           <div className="attach-grid">
             {recentShared.map(att => {
-              const picked = selectedShared.has(att.id)
+              const order = sharedOrder.get(att.id)
+              const picked = order !== undefined
               return (
-                <button key={att.id} type="button" className={'attach-thumb' + (picked ? ' picked' : '')}
-                  disabled={!!sendingUri} onClick={() => void pickShared(att)} title={att.filename}>
-                  {att.has_preview ? <img src={fileUrl(att.id, 'preview')} alt={att.filename} decoding="async"/> : <Images size={22}/>}
-                  {multi && <span className={'attach-badge' + (picked ? ' checked' : '')} aria-hidden="true">{picked && <Check size={12}/>}</span>}
-                </button>
+                <div key={att.id} className={'attach-thumb-wrap' + (picked ? ' picked' : '')}>
+                  <button type="button" className={'attach-thumb' + (picked ? ' picked' : '')}
+                    disabled={!!sendingUri}
+                    onPointerDown={e => startHold(e, att.id, () => toggleShared(att))}
+                    onPointerMove={moveHold}
+                    onPointerUp={cancelHold}
+                    onPointerCancel={cancelHold}
+                    onClick={() => void pickShared(att)}
+                    title={att.filename}>
+                    {att.has_preview ? <img src={fileUrl(att.id, 'preview')} alt={att.filename} decoding="async"/> : <Images size={22}/>}
+                  </button>
+                  <button type="button"
+                    className={'attach-badge' + (picked ? ' checked' : '')}
+                    aria-label={(picked ? 'Deselect ' : 'Select ') + att.filename}
+                    aria-pressed={picked}
+                    onClick={e => {
+                      e.stopPropagation()
+                      toggleShared(att)
+                    }}>
+                    {picked ? order : null}
+                  </button>
+                </div>
               )
             })}
           </div>
         ) : (
           <div className="attach-docs">
             {recentShared.map(att => {
-              const picked = selectedShared.has(att.id)
+              const order = sharedOrder.get(att.id)
+              const picked = order !== undefined
               return (
-                <button key={att.id} type="button" className={'attach-doc' + (picked ? ' picked' : '')}
-                  disabled={!!sendingUri} onClick={() => void pickShared(att)}>
-                  <FileText size={18}/>
-                  <span><strong>{att.filename}</strong><small>{sizeLabel(att.size)}</small></span>
-                  {multi && <span className={'attach-badge inline' + (picked ? ' checked' : '')} aria-hidden="true">{picked && <Check size={12}/>}</span>}
-                </button>
+                <div key={att.id} className={'attach-doc-wrap' + (picked ? ' picked' : '')}>
+                  <button type="button" className={'attach-doc' + (picked ? ' picked' : '')}
+                    disabled={!!sendingUri}
+                    onPointerDown={e => startHold(e, att.id, () => toggleShared(att))}
+                    onPointerMove={moveHold}
+                    onPointerUp={cancelHold}
+                    onPointerCancel={cancelHold}
+                    onClick={() => void pickShared(att)}>
+                    <FileText size={18}/>
+                    <span><strong>{att.filename}</strong><small>{sizeLabel(att.size)}</small></span>
+                  </button>
+                  <button type="button"
+                    className={'attach-badge inline' + (picked ? ' checked' : '')}
+                    aria-label={(picked ? 'Deselect ' : 'Select ') + att.filename}
+                    aria-pressed={picked}
+                    onClick={e => {
+                      e.stopPropagation()
+                      toggleShared(att)
+                    }}>
+                    {picked ? order : <Check size={11} className="attach-badge-hint"/>}
+                  </button>
+                </div>
               )
             })}
           </div>
         )}
       </div>
       <AnimatePresence>
-        {multi && pickedCount > 0 && (
+        {pickedCount > 0 && (
           <motion.div className="attach-footer"
             initial={{opacity: 0, height: 0}}
             animate={{opacity: 1, height: 'auto'}}
             exit={{opacity: 0, height: 0}}
             transition={{duration: 0.16}}>
+            <button type="button" className="button secondary attach-clear" onClick={clearSelection}>Clear</button>
             <span>{pickedCount} {pickedCount === 1 ? 'file' : 'files'} selected</span>
             <button type="button" className="button primary" disabled={!!sendingUri} onClick={() => void sendSelected()}>
               {sendingUri ? <LoaderCircle className="spin" size={15}/> : <Send size={15}/>} Send {pickedCount}

@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private String pendingShareJson;
     private String pendingOpenMessage;
+    private volatile String activeThreadId = "00000000-0000-0000-0000-000000000001";
     private final java.util.concurrent.ConcurrentHashMap<String, HttpURLConnection> speedRequests =
         new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Set<String> cancelledSpeed = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -143,7 +144,15 @@ public class MainActivity extends Activity {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = filePathCallback;
                 try {
-                    startActivityForResult(params.createIntent(), FILE_CHOOSER_REQ);
+                    Intent intent = params != null ? params.createIntent() : null;
+                    if (intent == null) {
+                        intent = new Intent(Intent.ACTION_GET_CONTENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                    }
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(Intent.createChooser(intent, "Select files"), FILE_CHOOSER_REQ);
                 } catch (Exception e) {
                     fileCallback = null;
                     return false;
@@ -431,7 +440,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
             try {
-                files.put(new JSONObject().put("uri", uri.toString()).put("name", name).put("size", size));
+                files.put(new JSONObject().put("uri", uri.toString()).put("name", name).put("size", size).put("thread_id", activeThreadId));
             } catch (org.json.JSONException ignored) {}
         }
         if (files.length() > 0) {
@@ -457,8 +466,17 @@ public class MainActivity extends Activity {
                 pendingWebPermission.deny();
             }
             pendingWebPermission = null;
+        } else if (requestCode == CAMERA_PERM_REQ) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         } else {
             super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+            if (requestCode == PERM_REQ && webView != null) {
+                boolean anyGranted = false;
+                for (int r : grantResults) if (r == PackageManager.PERMISSION_GRANTED) { anyGranted = true; break; }
+                if (anyGranted) {
+                    runOnUiThread(() -> webView.evaluateJavascript("window.dispatchEvent(new Event('lt:permissions-granted'))", null));
+                }
+            }
         }
     }
 
@@ -466,13 +484,26 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (updater.onActivityResult(requestCode, resultCode)) return;
         if (requestCode == FILE_CHOOSER_REQ && fileCallback != null) {
-            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
-            if (data != null && data.getClipData() != null) {
-                java.util.ArrayList<Uri> selected = new java.util.ArrayList<>();
-                ClipData clip = data.getClipData();
-                for (int i = 0; i < clip.getItemCount(); i++) selected.add(clip.getItemAt(i).getUri());
-                enqueueUris(selected);
-            } else if (results != null) enqueueUris(java.util.Arrays.asList(results));
+            java.util.LinkedHashSet<Uri> selected = new java.util.LinkedHashSet<>();
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    ClipData clip = data.getClipData();
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri u = clip.getItemAt(i).getUri();
+                        if (u != null) selected.add(u);
+                    }
+                }
+                if (data.getData() != null) {
+                    selected.add(data.getData());
+                }
+            }
+            if (selected.isEmpty()) {
+                Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                if (results != null) {
+                    for (Uri u : results) if (u != null) selected.add(u);
+                }
+            }
+            if (!selected.isEmpty()) enqueueUris(new java.util.ArrayList<>(selected));
             fileCallback.onReceiveValue(null);
             fileCallback = null;
         } else {
@@ -735,6 +766,11 @@ public class MainActivity extends Activity {
     }
 
     private class HostBridge {
+        @JavascriptInterface
+        public void setActiveThread(String threadId) {
+            if (TransferService.validId(threadId)) activeThreadId = threadId;
+        }
+
         @JavascriptInterface
         public String verifiedOrigin() {
             return NativeHost.current(MainActivity.this, "");

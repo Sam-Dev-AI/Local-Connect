@@ -807,6 +807,7 @@ export function Chat(props: Props) {
     newestKeyRef.current = ''
     setSelected(new Set())
     setEditing(undefined)
+    ;(window as Window & {LocalTransferHost?: {setActiveThread?: (id: string) => void}}).LocalTransferHost?.setActiveThread?.(timeline.activeThreadId)
   }, [timeline.activeThreadId])
 
   useLayoutEffect(() => {

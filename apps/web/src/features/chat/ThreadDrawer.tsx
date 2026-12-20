@@ -104,6 +104,9 @@ export function ChatRowMenu({
           value={editingName}
           maxLength={60}
           autoFocus
+          autoComplete="off"
+          enterKeyHint="done"
+          placeholder="Chat name"
           aria-label={'Rename ' + thread.name}
           onChange={event => setEditingName(event.target.value)}
           onKeyDown={event => { if (event.key === 'Escape') { setEditing(false); setEditingName(thread.name) } }}
@@ -285,12 +288,14 @@ export function ThreadDrawer({
             <form className="thread-new-form" onSubmit={handleCreate}>
               <input
                 type="text"
-                placeholder="New chat name (e.g. Private)"
+                placeholder="Chat name"
                 value={newName}
                 maxLength={60}
+                autoComplete="off"
+                enterKeyHint="done"
                 disabled={!connected || creating}
                 onChange={event => setNewName(event.target.value)}
-                aria-label="New chat name"
+                aria-label="Chat name"
               />
               <button type="submit" className="button primary" disabled={!connected || creating || !newName.trim()}>
                 <Plus size={15}/> New
@@ -328,7 +333,6 @@ export function ThreadDrawer({
                 <li className="thread-empty-filter">No chats match "{filter.trim()}"</li>
               )}
             </ul>
-            <p className="thread-footer-note">Tip: Use the three dots, right-click (PC), or long-press (mobile) on any chat to search, rename, or delete. Temp stays pinned by default.</p>
           </motion.aside>
         </motion.div>
       )}
