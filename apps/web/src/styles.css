@@ -1036,26 +1036,93 @@ p { line-height: 1.55; }
 }
 .sidebar-threads-head .icon-button { min-width: 28px; min-height: 28px; padding: 3px; }
 .sidebar-threads-list { display: grid; gap: 3px; overflow: auto; }
+.sidebar-thread-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding-right: 2px;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.sidebar-thread-row:hover { background: #ebece1; }
+.sidebar-thread-row.active { background: #e6ece0; border-color: #d9e2d4; }
 .sidebar-thread-btn {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  width: 100%;
   min-height: 34px;
-  padding: 6px 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  padding: 6px 4px 6px 10px;
+  border: 0;
   background: transparent;
   color: var(--muted);
   font-size: 13px;
   font-weight: 550;
   text-align: left;
 }
-.sidebar-thread-btn:hover { background: #ebece1; color: var(--ink); }
-.sidebar-thread-btn.active { background: #e6ece0; border-color: #d9e2d4; color: var(--accent); font-weight: 650; }
+.sidebar-thread-row:hover .sidebar-thread-btn { color: var(--ink); }
+.sidebar-thread-row.active .sidebar-thread-btn { color: var(--accent); font-weight: 650; }
 .sidebar-thread-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-thread-btn small { font-size: 10px; color: var(--muted); flex: none; }
+.thread-dots { min-width: 30px; min-height: 30px; padding: 3px; color: var(--muted); }
+.sidebar-thread-row .thread-dots { opacity: 0; transition: opacity 120ms ease; }
+.sidebar-thread-row:hover .thread-dots,
+.sidebar-thread-row:focus-within .thread-dots,
+.sidebar-thread-row.active .thread-dots,
+.thread-dots.open { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .sidebar-thread-row .thread-dots { opacity: 1; }
+  .thread-dots { min-width: 38px; min-height: 38px; }
+  .thread-item { user-select: none; -webkit-touch-callout: none; }
+}
+.thread-menu { width: min(214px, calc(100vw - 16px)); }
+.thread-menu-note { padding: 6px 9px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); margin-top: 3px; }
+.thread-filter-field { margin-top: 9px; max-width: none; }
+.thread-empty-filter { padding: 14px 8px; text-align: center; font-size: 13px; color: var(--muted); }
+.thread-rename-form.compact { padding: 2px; gap: 2px; }
+.thread-rename-form.compact input { min-height: 32px; padding: 4px 8px; font-size: 13px; }
+.thread-rename-form.compact .icon-button { min-width: 28px; min-height: 28px; padding: 3px; }
+.search-clear-btn { min-width: 26px; min-height: 26px; padding: 2px; }
+.date-toggle-active { color: var(--accent) !important; background: var(--accent-soft) !important; }
+.chat-search-scope { border-color: var(--line-strong) !important; }
+.chat-search-dates {
+  margin-top: 7px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+  display: grid;
+  gap: 7px;
+}
+.chat-search-date-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+.chat-search-date-presets button {
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  min-height: 28px;
+}
+.chat-search-date-inputs { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); }
+.chat-search-date-inputs label { display: flex; align-items: center; gap: 5px; }
+.chat-search-date-inputs input { border: 1px solid var(--line-strong); border-radius: 6px; padding: 3px 6px; background: var(--paper); color: var(--ink); font-size: 12px; }
+.chat-search-meta { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11px; color: var(--muted); }
+.search-thread-tag {
+  font-style: normal;
+  font-weight: 650;
+  font-size: 10px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid #d4e1d0;
+  border-radius: 999px;
+  padding: 1px 6px;
+}
 .thread-drawer-backdrop {
   position: fixed;
   inset: 0;

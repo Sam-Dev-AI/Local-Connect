@@ -1115,7 +1115,9 @@ export function Chat(props: Props) {
       </motion.div>}
     </AnimatePresence>
     {props.searchOpen && <ChatSearch query={query} setQuery={value => {setSearchMatch(''); setQuery(value)}}
-      connected={timeline.connected} revision={timeline.revision} timezone={timezone} onClose={props.onSearchClose}
+      connected={timeline.connected} revision={timeline.revision} timezone={timezone}
+      threads={timeline.threads} activeThreadId={timeline.activeThreadId}
+      onClose={props.onSearchClose}
       onJump={async (id, signal) => {
         if (!timeline.messages.some(message => message.id === id)) await timeline.jump(id, signal)
         signal.throwIfAborted()

@@ -5,7 +5,7 @@ import {ArrowDownUp, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquar
 import {useDelivery} from './features/transfers/Delivery'
 import {AndroidUpdate} from './features/connection/AndroidUpdate'
 import {Chat} from './features/chat/Chat'
-import {ThreadDrawer} from './features/chat/ThreadDrawer'
+import {ChatRowMenu, ThreadDrawer} from './features/chat/ThreadDrawer'
 import {ConfirmDialog} from './shared/ConfirmDialog'
 import {useDeviceArchive} from './features/library/useDeviceArchive'
 
@@ -26,10 +26,12 @@ const nav = [
   {id: 'trash', label: 'Trash', icon: Trash2},
 ] as const
 
-function Frame({page, setPage, session, connected, searchOpen, onSearch, threads, activeThread, onSelectThread, onOpenThreads, children}: {
+function Frame({page, setPage, session, connected, searchOpen, onSearch, threads, activeThread, onSelectThread, onOpenThreads, onRenameThread, onDeleteThread, onSearchInThread, notify, children}: {
   page: Page; setPage: (page: Page) => void; session: Session | null; connected: boolean; children: React.ReactNode
   searchOpen?: boolean; onSearch?: () => void
   threads?: Thread[]; activeThread?: Thread; onSelectThread?: (id: string) => void; onOpenThreads?: () => void
+  onRenameThread?: (id: string, name: string) => Promise<void>; onDeleteThread?: (thread: Thread) => void
+  onSearchInThread?: (id: string) => void; notify?: (message: string) => void
 }) {
   const current = nav.find(item => item.id === page)!
   const [collapsed, setCollapsed] = useState(() => {
@@ -68,12 +70,18 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, threads
           </div>
           <div className="sidebar-threads-list">
             {threads.map(thread => (
-              <button key={thread.id} type="button"
-                className={'sidebar-thread-btn' + (activeThread?.id === thread.id && page === 'chat' ? ' active' : '')}
-                onClick={() => { onSelectThread?.(thread.id); setPage('chat') }}>
-                <span className="sidebar-thread-name">{thread.name}</span>
-                {thread.is_default && <small>Default</small>}
-              </button>
+              <ChatRowMenu
+                key={thread.id}
+                compact
+                thread={thread}
+                active={activeThread?.id === thread.id && page === 'chat'}
+                connected={connected}
+                onSelect={() => { onSelectThread?.(thread.id); setPage('chat') }}
+                onRename={onRenameThread ?? (async () => {})}
+                onDelete={t => onDeleteThread?.(t)}
+                onSearch={id => onSearchInThread?.(id)}
+                notify={notify ?? (() => {})}
+              />
             ))}
           </div>
         </div>
@@ -172,14 +180,34 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
     const timer = window.setInterval(() => {if (Date.now() >= expiry) onUnauthorized()}, 30000)
     return () => window.clearInterval(timer)
   }, [session.expires_at, onUnauthorized])
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && page === 'chat') {
+        event.preventDefault()
+        setSearchOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [page])
 
   function choose(next: Page) { setPage(next); setFocus(null); setSearchOpen(false) }
+  function searchInThread(id: string) {
+    timeline.setActiveThread(id)
+    setPage('chat')
+    setFocus(null)
+    setSearchOpen(true)
+  }
   return <Frame page={page} setPage={choose} session={session} connected={timeline.connected} searchOpen={searchOpen}
     onSearch={() => setSearchOpen(open => !open)}
     threads={timeline.threads}
     activeThread={timeline.activeThread}
     onSelectThread={timeline.setActiveThread}
-    onOpenThreads={() => setThreadsOpen(true)}>
+    onOpenThreads={() => setThreadsOpen(true)}
+    onRenameThread={async (id, name) => { await timeline.renameThread(id, name); setToast('Renamed chat') }}
+    onDeleteThread={thread => setDeleteThreadTarget(thread)}
+    onSearchInThread={searchInThread}
+    notify={setToast}>
     {canInstall && mobile && !session.is_owner && !isBundledAndroidApp() && !installDismissed && (
       <div className="install-banner" role="region" aria-label="Install app">
         <span>Install Local Connect on your phone for instant access.</span>
@@ -232,6 +260,7 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
       onCreate={async name => { await timeline.createThread(name); setPage('chat'); setToast('Created chat "' + name.trim() + '"') }}
       onRename={async (id, name) => { await timeline.renameThread(id, name); setToast('Renamed chat') }}
       onDelete={thread => setDeleteThreadTarget(thread)}
+      onSearchInThread={searchInThread}
       onClose={() => setThreadsOpen(false)}
       notify={setToast}
     />
