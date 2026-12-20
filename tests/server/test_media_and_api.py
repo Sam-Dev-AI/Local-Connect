@@ -281,3 +281,43 @@ def test_direct_and_parallel_chunk_uploads(isolated_client):
     assert owner.get("/api/trash").json() == []
     assert owner.get(f"/api/files/{par_id}").status_code == 404
 
+
+def test_threads_crud_isolation_and_temp_protection(isolated_client):
+    owner, _, _ = isolated_client
+    headers = {"Origin": "https://127.0.0.1:8443"}
+
+    # Default Temp thread always exists and cannot be deleted or renamed
+    threads = owner.get("/api/threads").json()
+    assert len(threads) >= 1
+    temp = threads[0]
+    assert temp["name"] == "Temp"
+    assert temp["is_default"] is True
+    assert owner.delete(f"/api/threads/{temp['id']}", headers=headers).status_code == 409
+    assert owner.patch(f"/api/threads/{temp['id']}", json={"name": "Nope"}, headers=headers).status_code == 409
+
+    # Create a Private chat and send separate messages to Temp and Private
+    created = owner.post("/api/threads", json={"name": "Private"}, headers=headers)
+    assert created.status_code == 201, created.text
+    priv_id = created.json()["id"]
+
+    m_temp = str(uuid4())
+    m_priv = str(uuid4())
+    assert owner.post("/api/messages", json={"id": m_temp, "body": "daily note"}, headers=headers).status_code == 201
+    assert owner.post("/api/messages", json={"id": m_priv, "body": "secret doc note", "thread_id": priv_id}, headers=headers).status_code == 201
+
+    temp_items = owner.get(f"/api/messages?thread_id={temp['id']}").json()["items"]
+    priv_items = owner.get(f"/api/messages?thread_id={priv_id}").json()["items"]
+    assert [m["id"] for m in temp_items] == [m_temp]
+    assert [m["id"] for m in priv_items] == [m_priv]
+
+    # Rename Private -> Documents
+    renamed = owner.patch(f"/api/threads/{priv_id}", json={"name": "Documents"}, headers=headers)
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Documents"
+
+    # Delete Documents moves its messages to Trash cleanly without touching Temp
+    assert owner.delete(f"/api/threads/{priv_id}", headers=headers).status_code == 204
+    assert [m["id"] for m in owner.get(f"/api/messages?thread_id={temp['id']}").json()["items"]] == [m_temp]
+    assert any(m["id"] == m_priv for m in owner.get("/api/trash").json())
+
+

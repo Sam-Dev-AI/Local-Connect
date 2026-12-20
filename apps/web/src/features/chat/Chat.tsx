@@ -3,7 +3,7 @@ import {useVirtualizer} from '@tanstack/react-virtual'
 import {AnimatePresence, motion} from 'framer-motion'
 import {ArrowDown, Bookmark, Check, CheckCheck, CheckSquare, ChevronDown, Clipboard, Clock, Copy, ExternalLink, FileUp, FolderOpen, HardDriveDownload, Image as ImageIcon, Images, Layers, LoaderCircle, MessageSquare, Paperclip, Pencil, Play, RotateCcw, Save, Send, Share2, Trash2, X} from 'lucide-react'
 import {isBundledAndroidApp} from '../../../../android'
-import {api, fileUrl, messageOrder, sizeLabel, type Attachment, type Message, type Session, type TransferProgress} from '../../shared/api'
+import {api, fileUrl, messageOrder, sizeLabel, TEMP_THREAD_ID, type Attachment, type Message, type Session, type TransferProgress} from '../../shared/api'
 import {removeCached} from '../../shared/storage'
 import {kindIcon} from '../transfers/kindIcon'
 import {browserDocumentType, cacheFile, canNativeOpenFile, canShare, openActionMenu, openBrowserDocument, openNativeFile, saveAs, saveToGallery, shareAttachment, shareTextMessage} from '../transfers/files'
@@ -12,7 +12,7 @@ import {ChatSearch, MatchText} from './ChatSearch'
 import {ConfirmDialog} from '../../shared/ConfirmDialog'
 import {BatchCard} from '../transfers/BatchCard'
 import {getJobPreviewUrl, jobKind, useTransferQueue, type Job} from '../transfers/queue'
-import {androidCachedPreviewUrl, computePhotoBox, loadLocalPreview, peekPreviewUrl, refreshMediaIndex, useMediaStatus} from '../transfers/previewCache'
+import {androidCachedPreviewUrl, computePhotoBox, isPreviewDecoded, loadLocalPreview, markPreviewDecoded, peekPreviewUrl, refreshMediaIndex, useMediaStatus} from '../transfers/previewCache'
 import type {useTimeline} from './useTimeline'
 
 const FileViewer = lazy(() => import('../transfers/FileViewer').then(m => ({default: m.FileViewer})))
@@ -54,7 +54,7 @@ function saveDims(id: string, w: number, h: number) {
 }
 
 const OUTBOX_KEY = 'lt:outbox'
-type OutboxItem = {id: string; body: string; created_at?: string; failed?: boolean}
+type OutboxItem = {id: string; body: string; created_at?: string; failed?: boolean; thread_id?: string}
 function readOutbox(): OutboxItem[] {
   try {
     const raw = localStorage.getItem(OUTBOX_KEY)
@@ -289,7 +289,9 @@ const MessageCard = memo(function MessageCard({
   const [progress, setProgress] = useState<TransferProgress>()
   const [busy, setBusy] = useState(false)
   const [localPreview, setLocalPreview] = useState(() => (file && isPhoto ? peekPreviewUrl(file.id) : ''))
-  const [imgState, setImgState] = useState<'loading' | 'loaded' | 'error'>('loading')
+  const [imgState, setImgState] = useState<'loading' | 'loaded' | 'error'>(() =>
+    file && isPhoto && isPreviewDecoded(file.id) ? 'loaded' : 'loading'
+  )
   const [androidDiskMiss, setAndroidDiskMiss] = useState(false)
   const [dims, setDims] = useState<{w: number; h: number} | undefined>(() =>
     file ? (file.width && file.height ? {w: file.width, h: file.height} : readDims(file.id)) : undefined
@@ -331,17 +333,25 @@ const MessageCard = memo(function MessageCard({
     }
   }, [connected])
 
-  // Resolve best preview source:
+  // Resolve best preview source with ZERO URL swap on reconnect (prevents blinking!):
   // 1) In-memory LRU object URL (instant, zero flicker)
-  // 2) Android disk cache route when offline (or if preview exists locally)
-  // 3) Live LAN preview URL when connected (also disk-cached by MainActivity)
+  // 2) On Android bundled APK: ALWAYS try disk-cached /__preview/{id} FIRST even when connected,
+  //    so flipping connected false->true on launch never swaps img.src!
+  // 3) Live LAN preview URL when connected (which also populates previews_v2 atomically).
   const previewSrc = useMemo(() => {
     if (!file || !isPhoto) return ''
     if (localPreview) return localPreview
-    if (file.has_preview && connected) return fileUrl(file.id, 'preview')
     if (file.has_preview && ANDROID_BUNDLED && !androidDiskMiss) return androidCachedPreviewUrl(file.id)
+    if (file.has_preview && connected) return fileUrl(file.id, 'preview')
     return ''
   }, [file?.id, file?.has_preview, isPhoto, localPreview, connected, androidDiskMiss])
+
+  const imgRefCallback = useCallback((node: HTMLImageElement | null) => {
+    if (node && file && node.complete && node.naturalWidth > 0) {
+      markPreviewDecoded(file.id)
+      setImgState(prev => prev === 'loaded' ? prev : 'loaded')
+    }
+  }, [file?.id])
 
   const photoBox = useMemo(() => (isPhoto ? computePhotoBox(dims, viewportW, viewportH) : undefined), [isPhoto, dims?.w, dims?.h, viewportW, viewportH])
 
@@ -491,9 +501,10 @@ const MessageCard = memo(function MessageCard({
                 disabled={!connected && !cached && !previewSrc}
                 aria-label={'Preview ' + file.filename}>
                 {previewSrc && imgState !== 'error' ? (
-                  <img src={previewSrc} alt="" decoding="async" draggable={false}
+                  <img ref={imgRefCallback} src={previewSrc} alt="" decoding="async" draggable={false}
                     onLoad={e => {
                       const {naturalWidth: w, naturalHeight: h} = e.currentTarget
+                      markPreviewDecoded(file.id)
                       setImgState('loaded')
                       if (w && h && (!dims || (!file.width && !file.height))) {
                         saveDims(file.id, w, h)
@@ -696,10 +707,11 @@ export function Chat(props: Props) {
     const groups = new Map<string, Message[]>()
     const today = formatting.day.format(new Date())
     const seenIds = new Set(timeline.messages.map(m => m.id))
+    const activeThread = timeline.activeThreadId
 
     const combined: {message: Message; pending?: boolean; failed?: boolean}[] = timeline.messages.map(message => ({message}))
     for (const item of outbox) {
-      if (!seenIds.has(item.id)) {
+      if (!seenIds.has(item.id) && (item.thread_id || TEMP_THREAD_ID) === activeThread) {
         combined.push({
           pending: true,
           failed: item.failed,
@@ -711,6 +723,7 @@ export function Chat(props: Props) {
             created_at: item.created_at ?? new Date().toISOString(),
             deleted_at: null,
             attachment: null,
+            thread_id: item.thread_id || TEMP_THREAD_ID,
           },
         })
       }
@@ -731,7 +744,7 @@ export function Chat(props: Props) {
     }
 
     // Merge outgoing file jobs directly into the chat timeline (WhatsApp-style, clock -> single tick -> double tick).
-    const pendingJobs = queue.jobs.filter(job => !seenIds.has(job.id))
+    const pendingJobs = queue.jobs.filter(job => !seenIds.has(job.id) && (job.thread_id || TEMP_THREAD_ID) === activeThread)
     const pendingBatches = new Map<string, Job[]>()
     for (const job of pendingJobs) {
       const createdAt = new Date(job.created || Date.now()).toISOString()
@@ -750,7 +763,7 @@ export function Chat(props: Props) {
       }
     }
     return next
-  }, [timeline.messages, outbox, queue.jobs, session.id, session.name, formatting])
+  }, [timeline.messages, timeline.activeThreadId, outbox, queue.jobs, session.id, session.name, formatting])
 
   const estimateRowSize = useCallback((index: number) => {
     const row = rows[index]
@@ -786,6 +799,16 @@ export function Chat(props: Props) {
     scrollEndThreshold: 90,
   })
 
+  useEffect(() => {
+    initialScroll.current = false
+    oldPage.current = null
+    knownIds.current = null
+    freshIds.current.clear()
+    newestKeyRef.current = ''
+    setSelected(new Set())
+    setEditing(undefined)
+  }, [timeline.activeThreadId])
+
   useLayoutEffect(() => {
     if (!props.active || initialScroll.current) return
     if (!rows.length) {
@@ -798,7 +821,7 @@ export function Chat(props: Props) {
       if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
     }
     setReady(true)
-  }, [rows.length, timeline.cacheReady, timeline.loading, props.active, props.focus, virtual])
+  }, [rows.length, timeline.cacheReady, timeline.loading, timeline.activeThreadId, props.active, props.focus, virtual])
 
   useLayoutEffect(() => {
     if (!props.focus) return
@@ -841,7 +864,7 @@ export function Chat(props: Props) {
         const next = remaining.find(item => !item.failed)
         if (!next) break
         try {
-          const message = await api<Message>('/messages', 'POST', {id: next.id, body: next.body})
+          const message = await api<Message>('/messages', 'POST', {id: next.id, body: next.body, thread_id: next.thread_id || TEMP_THREAD_ID})
           timeline.add(message)
           remaining = remaining.filter(item => item.id !== next.id)
           writeOutbox(remaining)
@@ -942,7 +965,9 @@ export function Chat(props: Props) {
       const first = virtual.getVirtualItems().find(item => item.end > current.scrollTop + 10)
       const nextDay = first ? rows[first.index]?.date ?? '' : ''
       setActiveDay(prev => prev === nextDay ? prev : nextDay)
-      if (timeline.connected && current.scrollTop < 360 && timeline.before && oldPage.current !== timeline.before && initialScroll.current) {
+      // Trigger prefetched bucket swap early (well before user hits the top of the scroll container).
+      const prefetchThreshold = Math.max(1600, current.clientHeight * 2.2)
+      if (timeline.connected && current.scrollTop < prefetchThreshold && timeline.before && oldPage.current !== timeline.before && initialScroll.current) {
         oldPage.current = timeline.before
         void timeline.loadOlder().finally(() => {oldPage.current = null})
       }
@@ -959,7 +984,7 @@ export function Chat(props: Props) {
     const body = composerBody.trim()
     if (editing && !timeline.connected) return
     if (!editing && !timeline.connected) {
-      const next = [...outbox, {id: crypto.randomUUID(), body, created_at: new Date().toISOString()}]
+      const next = [...outbox, {id: crypto.randomUUID(), body, created_at: new Date().toISOString(), thread_id: timeline.activeThreadId}]
       writeOutbox(next)
       setOutbox(next)
       setDraft(current => current.trim() === body ? '' : current)
@@ -973,7 +998,7 @@ export function Chat(props: Props) {
         timeline.replace(editing.message, message)
         setEditing(undefined)
       } else {
-        const message = await api<Message>('/messages', 'POST', {id: crypto.randomUUID(), body})
+        const message = await api<Message>('/messages', 'POST', {id: crypto.randomUUID(), body, thread_id: timeline.activeThreadId})
         setDraft(current => current.trim() === body ? '' : current)
         timeline.add(message)
         requestAnimationFrame(() => virtual.scrollToEnd())
@@ -984,7 +1009,7 @@ export function Chat(props: Props) {
 
   async function sendNativeEntries(entries: NativeEntry[]) {
     if (editing || !entries.length) return
-    if (queue.enqueueNative(entries)) {
+    if (queue.enqueueNative(entries, timeline.activeThreadId)) {
       requestAnimationFrame(() => virtual.scrollToEnd())
       return
     }
@@ -994,7 +1019,7 @@ export function Chat(props: Props) {
 
   async function sendFiles(files: File[]) {
     if (editing || !files.length) return
-    await queue.enqueue(files, recipient || undefined)
+    await queue.enqueue(files, recipient || undefined, timeline.activeThreadId)
     requestAnimationFrame(() => virtual.scrollToEnd())
   }
 
@@ -1039,7 +1064,7 @@ export function Chat(props: Props) {
     closePastePreview()
     const trimmed = caption.trim()
     if (trimmed && timeline.connected) {
-      await api<Message>('/messages', 'POST', {id: crypto.randomUUID(), body: trimmed})
+      await api<Message>('/messages', 'POST', {id: crypto.randomUUID(), body: trimmed, thread_id: timeline.activeThreadId})
         .then(msg => timeline.add(msg))
         .catch(() => {})
     }

@@ -120,7 +120,7 @@ def test_ui_photo_links_outbox_status_and_lazy_chunks(ui_server):
         pair_url = f"{origin}/#pair={pair_token}"
 
         phone.goto(pair_url)
-        expect(phone.get_by_role("heading", name="Chat", exact=True)).to_be_visible(timeout=15_000)
+        expect(phone.get_by_role("heading", name="Temp", exact=True)).to_be_visible(timeout=15_000)
         expect(phone.locator(".host-status.online")).to_be_visible(timeout=15_000)
         expect(phone.get_by_role("button", name="Scan QR code")).to_have_count(0)
 

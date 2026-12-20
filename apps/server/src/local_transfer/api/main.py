@@ -17,7 +17,7 @@ from ..infrastructure.archive import LibraryArchive
 from ..infrastructure.discovery import start as start_discovery
 from ..infrastructure.certificates import host_certificate, trust_on_windows, windows_trusts
 from ..infrastructure.database import open_pool
-from ..modules import android_update, chat, library, media, pairing, sync, transfers
+from ..modules import android_update, chat, library, media, pairing, sync, threads, transfers
 
 
 def create_app():
@@ -106,7 +106,7 @@ def create_app():
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    for module in (pairing, chat, library, media, sync, android_update, transfers):
+    for module in (pairing, threads, chat, library, media, sync, android_update, transfers):
         app.include_router(module.router)
 
     @app.get("/health")

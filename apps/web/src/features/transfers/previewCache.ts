@@ -2,9 +2,60 @@ import {useEffect, useState} from 'react'
 import type {Attachment} from '../../shared/api'
 import {cacheEntries, readFile, type MediaEntry} from '../../shared/storage'
 
-const MAX_PREVIEW_URLS = 200
+const MAX_PREVIEW_URLS = 250
 const previewUrlMap = new Map<string, {url: string; revoke: boolean}>()
 const inflightPreview = new Map<string, Promise<string>>()
+const decodedPreviewIds = new Set<string>()
+const warmQueue: string[] = []
+const warmedUrls = new Set<string>()
+let warming = false
+
+export function isPreviewDecoded(id: string): boolean {
+  return decodedPreviewIds.has(id)
+}
+
+export function markPreviewDecoded(id: string) {
+  decodedPreviewIds.add(id)
+  if (decodedPreviewIds.size > 600) {
+    const first = decodedPreviewIds.values().next().value
+    if (first !== undefined) decodedPreviewIds.delete(first)
+  }
+}
+
+function drainWarmQueue() {
+  if (warming || !warmQueue.length) return
+  warming = true
+  let active = 0
+  const maxConcurrent = 2
+  const next = () => {
+    while (active < maxConcurrent && warmQueue.length) {
+      const url = warmQueue.shift()!
+      if (warmedUrls.has(url)) continue
+      warmedUrls.add(url)
+      if (warmedUrls.size > 400) {
+        const oldest = warmedUrls.values().next().value
+        if (oldest !== undefined) warmedUrls.delete(oldest)
+      }
+      active++
+      const img = new Image()
+      img.decoding = 'async'
+      const done = () => { active--; next() }
+      img.onload = done
+      img.onerror = done
+      img.src = url
+    }
+    if (active === 0) warming = false
+  }
+  next()
+}
+
+export function warmPreviewUrls(urls: {id: string; url: string}[]) {
+  for (const item of urls) {
+    if (!item.url || decodedPreviewIds.has(item.id) || warmedUrls.has(item.url)) continue
+    warmQueue.push(item.url)
+  }
+  drainWarmQueue()
+}
 
 export function peekPreviewUrl(id: string): string {
   const hit = previewUrlMap.get(id)

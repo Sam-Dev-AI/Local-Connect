@@ -1,11 +1,17 @@
 import {apiOrigin} from '../../../android'
 
 export type Session = {id: string; name: string; is_owner: boolean; expires_at: string}
+export type Thread = {
+  id: string; name: string; is_default: boolean; sort_order: number
+  created_at: string; updated_at: string; message_count: number
+  last_message_at: string | null; last_preview: string | null
+}
+export const TEMP_THREAD_ID = '00000000-0000-0000-0000-000000000001'
 export type Attachment = {
   id: string; filename: string; size: number; mime: string; kind: string; sha256: string; has_preview: boolean
   width?: number | null; height?: number | null
 }
-export type Message = {id: string; body: string; device_id: string; device_name: string; created_at: string; deleted_at: string | null; attachment: Attachment | null; recipient_id?: string | null; batch_id?: string | null; delivered_at?: string | null}
+export type Message = {id: string; body: string; device_id: string; device_name: string; created_at: string; deleted_at: string | null; attachment: Attachment | null; recipient_id?: string | null; batch_id?: string | null; delivered_at?: string | null; thread_id?: string}
 export type History = {items: Message[]; before: string | null; has_newer: boolean}
 export type Change = {seq: number; id: string; message: Message | null}
 export type Delta = {cursor: number; events: Change[]; more: boolean}

@@ -1,11 +1,11 @@
 import {useCallback, useEffect, useState} from 'react'
 import {openDB} from 'idb'
 import {apiOrigin} from '../../../../android'
-import {api, ApiError, type Message, type Session} from '../../shared/api'
+import {api, ApiError, TEMP_THREAD_ID, type Message, type Session} from '../../shared/api'
 
 export type Job = {
   id: string; account: string; name: string; size: number; offset: number; created: number
-  recipient?: string; batch?: string; file?: File; desktop?: boolean
+  recipient?: string; batch?: string; thread_id?: string; file?: File; desktop?: boolean
   mime?: string; kind?: string; width?: number; height?: number; has_thumb?: boolean
   state: 'waiting' | 'sending' | 'attention' | 'cancelled'; error?: string; speed?: number
 }
@@ -93,12 +93,12 @@ function base64(bytes: Uint8Array) {
   return btoa(binary)
 }
 
-async function stageLocally(file: File, batch: string | undefined, recipient: string | undefined) {
+async function stageLocally(file: File, batch: string | undefined, recipient: string | undefined, threadId: string) {
   const native = platform.LocalTransferHost
   const desktop = platform.pywebview?.api
   if (!native?.stageChunk && !desktop?.stage_browser_chunk) return false
   const id = crypto.randomUUID()
-  const item = {id, name: file.name, mime: file.type || undefined, size: file.size, created: Date.now(), batch, recipient}
+  const item = {id, name: file.name, mime: file.type || undefined, size: file.size, created: Date.now(), batch, recipient, thread_id: threadId}
   try {
     const stride = 512 * 1024
     for (let offset = 0; offset < Math.max(file.size, 1); offset += stride) {
@@ -149,6 +149,7 @@ async function transmit(job: Job, signal: AbortSignal) {
     const params = new URLSearchParams({filename: job.name, sha256: sha})
     if (job.batch) params.set('batch_id', job.batch)
     if (job.recipient) params.set('recipient_id', job.recipient)
+    if (job.thread_id) params.set('thread_id', job.thread_id)
     const response = await fetch(apiOrigin() + '/api/transfers/direct/' + job.id + '?' + params, {
       method: 'POST', credentials: 'include', signal,
       headers: {'Content-Type': 'application/octet-stream'}, body: bytes,
@@ -167,6 +168,7 @@ async function transmit(job: Job, signal: AbortSignal) {
   const base = '/transfers/' + job.id
   let result = await api<Snapshot>(base, 'PUT', {
     filename: job.name, size: job.size, batch_id: job.batch, recipient_id: job.recipient,
+    thread_id: job.thread_id,
   }, signal)
   const started = performance.now()
 
@@ -365,7 +367,7 @@ export function useTransferQueue(
     return () => { active = false; window.clearInterval(timer); window.removeEventListener('online', kick) }
   }, [account, connected, onComplete, session.is_owner])
 
-  async function enqueue(files: File[], recipient?: string) {
+  async function enqueue(files: File[], recipient?: string, threadId: string = TEMP_THREAD_ID) {
     if (!files.length) return
     const batch = files.length > 1 ? crypto.randomUUID() : undefined
     try {
@@ -373,18 +375,19 @@ export function useTransferQueue(
       if (tooLarge) throw new Error(tooLarge.name + ' exceeds the 10 GiB limit')
       const now = Date.now()
       for (const [index, file] of files.entries()) {
-        if (await stageLocally(file, batch, recipient)) continue
+        if (await stageLocally(file, batch, recipient, threadId)) continue
         const kind = inferKind(file.name, file.type)
         await put({id: crypto.randomUUID(), account, name: file.name, mime: file.type || undefined, kind,
-          size: file.size, offset: 0, created: now + index, state: 'waiting', file, batch, recipient})
+          size: file.size, offset: 0, created: now + index, state: 'waiting', file, batch, recipient, thread_id: threadId})
       }
       refresh()
     } catch (error) { notify((error as Error).message) }
   }
 
-  function enqueueNative(files: NativeEntry[]) {
+  function enqueueNative(files: NativeEntry[], threadId: string = TEMP_THREAD_ID) {
     if (!platform.LocalTransferHost?.enqueueTransfer) return false
-    platform.LocalTransferHost.enqueueTransfer(apiOrigin(), JSON.stringify(files))
+    const tagged = files.map(f => ({...f, thread_id: threadId}))
+    platform.LocalTransferHost.enqueueTransfer(apiOrigin(), JSON.stringify(tagged))
     return true
   }
 

@@ -1,16 +1,18 @@
 import {Suspense, lazy, useCallback, useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {AnimatePresence, MotionConfig, motion} from 'framer-motion'
-import {ArrowDownUp, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
+import {ArrowDownUp, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
 import {useDelivery} from './features/transfers/Delivery'
 import {AndroidUpdate} from './features/connection/AndroidUpdate'
 import {Chat} from './features/chat/Chat'
+import {ThreadDrawer} from './features/chat/ThreadDrawer'
+import {ConfirmDialog} from './shared/ConfirmDialog'
 import {useDeviceArchive} from './features/library/useDeviceArchive'
 
 const Connection = lazy(() => import('./features/connection/Connection').then(m => ({default: m.Connection})))
 const Library = lazy(() => import('./features/library/Library').then(m => ({default: m.Library})))
 import {useTimeline} from './features/chat/useTimeline'
-import {api, ApiError, type Session} from './shared/api'
+import {api, ApiError, type Session, type Thread} from './shared/api'
 import {clearPrivateStorage, readMessages, readMeta, savedSession, writeMeta} from './shared/storage'
 import {isBundledAndroidApp, probeWithTimeout, saveHostOrigin, savedHostOrigin} from '../../android'
 import {useInstallPrompt} from './shared/useInstallPrompt'
@@ -24,9 +26,10 @@ const nav = [
   {id: 'trash', label: 'Trash', icon: Trash2},
 ] as const
 
-function Frame({page, setPage, session, connected, searchOpen, onSearch, children}: {
+function Frame({page, setPage, session, connected, searchOpen, onSearch, threads, activeThread, onSelectThread, onOpenThreads, children}: {
   page: Page; setPage: (page: Page) => void; session: Session | null; connected: boolean; children: React.ReactNode
   searchOpen?: boolean; onSearch?: () => void
+  threads?: Thread[]; activeThread?: Thread; onSelectThread?: (id: string) => void; onOpenThreads?: () => void
 }) {
   const current = nav.find(item => item.id === page)!
   const [collapsed, setCollapsed] = useState(() => {
@@ -57,6 +60,24 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, childre
         transition={{type: 'spring', stiffness: 480, damping: 32}}>
         {id === page && <motion.span layoutId="nav-active-pill" className="nav-active-pill" transition={{type: 'spring', stiffness: 460, damping: 36}}/>}
         <Icon size={19}/><span className="sidebar-label">{label}</span></motion.button>)}</nav>
+      {session && threads && threads.length > 0 && !collapsed && (
+        <div className="sidebar-threads">
+          <div className="sidebar-threads-head">
+            <span>Chats</span>
+            {onOpenThreads && <button type="button" className="icon-button" aria-label="Manage or create chats" title="New or manage chats" onClick={onOpenThreads}><Plus size={15}/></button>}
+          </div>
+          <div className="sidebar-threads-list">
+            {threads.map(thread => (
+              <button key={thread.id} type="button"
+                className={'sidebar-thread-btn' + (activeThread?.id === thread.id && page === 'chat' ? ' active' : '')}
+                onClick={() => { onSelectThread?.(thread.id); setPage('chat') }}>
+                <span className="sidebar-thread-name">{thread.name}</span>
+                {thread.is_default && <small>Default</small>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="sidebar-end" title={session?.name ?? 'Unpaired device'}>
         <span className="side-icon"><DeviceIcon size={19}/></span>
         <span className="sidebar-label">{session ? 'This device' : 'Unpaired device'}</span>
@@ -66,8 +87,20 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, childre
       <header className="topbar">
         <button className="icon-button sidebar-toggle" type="button" title={toggleLabel} aria-label={toggleLabel}
           aria-controls="main-navigation" aria-expanded={!collapsed} onClick={toggleSidebar}><ToggleIcon size={19}/></button>
-        <div className="top-title"><current.icon size={19} aria-hidden="true"/>
-          {page === 'chat' ? <h1>{current.label}</h1> : <strong>{current.label}</strong>}
+        <div className="top-title">
+          {page === 'chat' && activeThread && onOpenThreads ? (
+            <button type="button" className="chat-switcher-btn" onClick={onOpenThreads}
+              aria-label={'Switch chat, current: ' + activeThread.name}>
+              <current.icon size={18} aria-hidden="true"/>
+              <h1>{activeThread.name}</h1>
+              <ChevronDown size={15} aria-hidden="true"/>
+            </button>
+          ) : (
+            <>
+              <current.icon size={19} aria-hidden="true"/>
+              {page === 'chat' ? <h1>{current.label}</h1> : <strong>{current.label}</strong>}
+            </>
+          )}
         </div>
         <div className="topbar-actions">
           {page === 'chat' && onSearch && <button className="icon-button" type="button" title="Search chat"
@@ -94,6 +127,8 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
   const [notificationFile, setNotificationFile] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [threadsOpen, setThreadsOpen] = useState(false)
+  const [deleteThreadTarget, setDeleteThreadTarget] = useState<Thread>()
   const [toast, setToast] = useState('')
   const [timezone, setTimezone] = useState('Asia/Kolkata')
   const [mobile, setMobile] = useState(() => /Android/i.test(navigator.userAgent))
@@ -140,7 +175,11 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
 
   function choose(next: Page) { setPage(next); setFocus(null); setSearchOpen(false) }
   return <Frame page={page} setPage={choose} session={session} connected={timeline.connected} searchOpen={searchOpen}
-    onSearch={() => setSearchOpen(open => !open)}>
+    onSearch={() => setSearchOpen(open => !open)}
+    threads={timeline.threads}
+    activeThread={timeline.activeThread}
+    onSelectThread={timeline.setActiveThread}
+    onOpenThreads={() => setThreadsOpen(true)}>
     {canInstall && mobile && !session.is_owner && !isBundledAndroidApp() && !installDismissed && (
       <div className="install-banner" role="region" aria-label="Install app">
         <span>Install Local Connect on your phone for instant access.</span>
@@ -184,6 +223,34 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
           }}/>
       </Suspense>
     </div>
+    <ThreadDrawer
+      open={threadsOpen}
+      threads={timeline.threads}
+      activeThreadId={timeline.activeThreadId}
+      connected={timeline.connected}
+      onSelect={id => { timeline.setActiveThread(id); setPage('chat') }}
+      onCreate={async name => { await timeline.createThread(name); setPage('chat'); setToast('Created chat "' + name.trim() + '"') }}
+      onRename={async (id, name) => { await timeline.renameThread(id, name); setToast('Renamed chat') }}
+      onDelete={thread => setDeleteThreadTarget(thread)}
+      onClose={() => setThreadsOpen(false)}
+      notify={setToast}
+    />
+    <ConfirmDialog
+      open={!!deleteThreadTarget}
+      title="Delete chat"
+      message={deleteThreadTarget ? `Delete "${deleteThreadTarget.name}"? Its messages will be moved to Trash for 30 days.` : ''}
+      confirmLabel="Delete chat"
+      danger
+      onCancel={() => setDeleteThreadTarget(undefined)}
+      onConfirm={() => {
+        const target = deleteThreadTarget
+        setDeleteThreadTarget(undefined)
+        if (!target) return
+        void timeline.deleteThread(target.id)
+          .then(() => setToast('Deleted "' + target.name + '"'))
+          .catch(error => setToast((error as Error).message))
+      }}
+    />
     <AnimatePresence>
       {toast && <motion.div key="toast" className="toast" role="status"
         initial={{opacity: 0, y: -8, scale: 0.96}}

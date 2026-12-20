@@ -181,8 +181,10 @@ public class TransferService extends Service {
             String name = item.optString("name", "file");
             String mime = guessMime(name, item.optString("mime", ""));
             String kind = classifyKind(name, mime);
+            String threadId = item.optString("thread_id", "00000000-0000-0000-0000-000000000001");
+            if (!validId(threadId)) threadId = "00000000-0000-0000-0000-000000000001";
             item.put("origin", origin).put("pin", NativeHost.pin()).put("offset", 0)
-                .put("state", "waiting").put("mime", mime).put("kind", kind);
+                .put("state", "waiting").put("mime", mime).put("kind", kind).put("thread_id", threadId);
             if ("photo".equals(kind)) generatePhotoMeta(context, id, target, item);
             save(context, item);
             emitQueueChanged();
@@ -216,8 +218,10 @@ public class TransferService extends Service {
                     String name = item.getString("name");
                     String mime = guessMime(name, item.optString("mime", ""));
                     String kind = classifyKind(name, mime);
+                    String threadId = item.optString("thread_id", "00000000-0000-0000-0000-000000000001");
+                    if (!validId(threadId)) threadId = "00000000-0000-0000-0000-000000000001";
                     JSONObject job = new JSONObject().put("id", id).put("name", name)
-                        .put("mime", mime).put("kind", kind)
+                        .put("mime", mime).put("kind", kind).put("thread_id", threadId)
                         .put("created", System.currentTimeMillis()).put("offset", 0)
                         .put("origin", origin).put("pin", NativeHost.pin()).put("batch", batch).put("state", "waiting");
                     try {
@@ -506,6 +510,8 @@ public class TransferService extends Service {
             if (!digest.isEmpty()) directPath.append("&sha256=").append(digest);
             String batch = job.optString("batch", "");
             if (!batch.isEmpty()) directPath.append("&batch_id=").append(Uri.encode(batch));
+            String threadId = job.optString("thread_id", "");
+            if (validId(threadId)) directPath.append("&thread_id=").append(Uri.encode(threadId));
             request("POST", directPath.toString(), null, source, 0, size);
             double speed = size * 1e9 / Math.max(50_000_000, System.nanoTime() - started);
             updateProgress(id, size, speed, "sending", true);
@@ -515,6 +521,8 @@ public class TransferService extends Service {
         }
         JSONObject draft = new JSONObject().put("filename", job.getString("name"))
             .put("size", size).put("batch_id", job.opt("batch"));
+        String draftThread = job.optString("thread_id", "");
+        if (validId(draftThread)) draft.put("thread_id", draftThread);
         JSONObject result = request("PUT", base, draft, null, 0, 0);
         if ("open".equals(result.getString("state")) && size > 0) {
             java.util.Set<Long> doneOffsets = new java.util.HashSet<>();

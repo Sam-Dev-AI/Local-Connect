@@ -12,6 +12,7 @@ from ..infrastructure.database import record_change
 from . import media
 from .chat import load_message
 from .pairing import OWNER_ID, require_owner, require_session
+from .threads import resolve_thread, touch_thread
 
 router = APIRouter(prefix="/api")
 CHUNK = 4 * 1024**2
@@ -36,6 +37,7 @@ class TransferDraft(BaseModel):
     size: int = Field(ge=0, le=media.MAX_UPLOAD)
     recipient_id: UUID | None = None
     batch_id: UUID | None = None
+    thread_id: UUID | None = None
 
 
 class Digest(BaseModel):
@@ -120,6 +122,7 @@ async def direct_upload(
     filename: str = Query(min_length=1, max_length=1024),
     recipient_id: UUID | None = Query(None),
     batch_id: UUID | None = Query(None),
+    thread_id: UUID | None = Query(None),
     sha256: str | None = Query(None, pattern=r"^[0-9a-f]{64}$"),
 ):
     sender = await run_in_threadpool(require_session, request)
@@ -134,11 +137,11 @@ async def direct_upload(
     if sha256 and checksum != sha256:
         raise HTTPException(422, "File integrity check failed")
     return await run_in_threadpool(
-        _save_direct, request, sender, transfer_id, filename, recipient_id, batch_id, data, checksum
+        _save_direct, request, sender, transfer_id, filename, recipient_id, batch_id, thread_id, data, checksum
     )
 
 
-def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id, data, checksum):
+def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id, thread_id, data, checksum):
     safe = media.safe_name(filename)
     size = len(data)
     root = request.app.state.library
@@ -152,6 +155,7 @@ def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id,
                 return snapshot(db, row)
             raise HTTPException(409, "This transfer ID is already in progress")
         recipient = _resolve_recipient(db, sender, recipient_id)
+        target_thread = resolve_thread(db, thread_id)
         target = media.original(root, transfer_id)
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = path_for(request, transfer_id)
@@ -166,14 +170,14 @@ def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id,
                 raise HTTPException(507, "The laptop library drive is full") from error
             raise
         db.execute(
-            """INSERT INTO transfers (id, sender_id, recipient_id, batch_id, filename, size, uploaded, state)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,'complete')""",
-            (transfer_id, sender["id"], recipient, batch_id, safe, size, size),
+            """INSERT INTO transfers (id, sender_id, recipient_id, batch_id, thread_id, filename, size, uploaded, state)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'complete')""",
+            (transfer_id, sender["id"], recipient, batch_id, target_thread, safe, size, size),
         )
         if not db.execute(
-            """INSERT INTO messages (id, device_id, recipient_id, batch_id)
-               VALUES (%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING RETURNING id""",
-            (transfer_id, sender["id"], recipient, batch_id),
+            """INSERT INTO messages (id, device_id, recipient_id, batch_id, thread_id)
+               VALUES (%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING RETURNING id""",
+            (transfer_id, sender["id"], recipient, batch_id, target_thread),
         ).fetchone():
             raise HTTPException(409, "This message ID is already in use")
         mime, kind = media.file_kind(safe)
@@ -183,6 +187,7 @@ def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id,
                VALUES (%s,%s,%s,%s,%s,%s,%s,false,%s)""",
             (transfer_id, transfer_id, safe, size, mime, kind, checksum, kind == "photo"),
         )
+        touch_thread(db, target_thread)
         record_change(db, transfer_id)
         return {"offset": size, "state": "complete", "message": load_message(db, transfer_id)}
 
@@ -201,9 +206,10 @@ def begin(transfer_id: UUID, body: TransferDraft, request: Request):
                 if body.recipient_id and body.recipient_id != OWNER_ID:
                     raise HTTPException(403, "This device can only send to the laptop")
                 recipient = OWNER_ID
-            db.execute("""INSERT INTO transfers (id, sender_id, recipient_id, batch_id, filename, size)
-                VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
-                (transfer_id, sender["id"], recipient, body.batch_id, media.safe_name(body.filename), body.size))
+            target_thread = resolve_thread(db, body.thread_id)
+            db.execute("""INSERT INTO transfers (id, sender_id, recipient_id, batch_id, thread_id, filename, size)
+                VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
+                (transfer_id, sender["id"], recipient, body.batch_id, target_thread, media.safe_name(body.filename), body.size))
         row = owned(db, transfer_id, sender)
         if row['state'] == 'cancelled':
             return snapshot(db, row)
@@ -340,9 +346,9 @@ def finish(transfer_id: UUID, body: Digest, request: Request):
                 checksum = hashlib.file_digest(stream, "sha256").hexdigest()
             if body.sha256 and checksum != body.sha256:
                 raise HTTPException(422, "File integrity check failed")
-            if not db.execute("""INSERT INTO messages (id, device_id, recipient_id, batch_id)
-                VALUES (%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING RETURNING id""",
-                (transfer_id, sender["id"], row["recipient_id"], row["batch_id"])).fetchone():
+            if not db.execute("""INSERT INTO messages (id, device_id, recipient_id, batch_id, thread_id)
+                VALUES (%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING RETURNING id""",
+                (transfer_id, sender["id"], row["recipient_id"], row["batch_id"], row["thread_id"])).fetchone():
                 raise HTTPException(409, "This message ID is already in use")
             if source != target:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -355,6 +361,7 @@ def finish(transfer_id: UUID, body: Digest, request: Request):
             db.execute("UPDATE transfers SET uploaded = %s, state = 'complete', updated_at = now() WHERE id = %s",
                        (row["size"], transfer_id))
             db.execute("DELETE FROM transfer_chunks WHERE transfer_id = %s", (transfer_id,))
+            touch_thread(db, row["thread_id"])
             record_change(db, transfer_id)
             with _stage_locks_guard:
                 _stage_locks.pop(transfer_id, None)

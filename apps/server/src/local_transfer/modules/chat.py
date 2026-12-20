@@ -6,11 +6,12 @@ from pydantic import BaseModel, Field
 
 from ..infrastructure.database import record_change
 from .pairing import OWNER_ID, require_session
+from .threads import TEMP_THREAD_ID, resolve_thread, touch_thread
 
 router = APIRouter(prefix="/api")
 FIELDS = """
     SELECT m.id, m.body, m.device_id, d.name AS device_name, m.created_at, m.deleted_at,
-        m.recipient_id, m.batch_id, m.delivered_at,
+        m.recipient_id, m.batch_id, m.delivered_at, m.thread_id,
         CASE WHEN a.id IS NOT NULL THEN jsonb_build_object(
             'id', a.id, 'filename', a.filename, 'size', a.size, 'mime', a.mime,
             'kind', a.kind, 'sha256', a.sha256, 'has_preview', a.has_preview,
@@ -28,6 +29,7 @@ class Draft(BaseModel):
     id: UUID
     body: str = Field(min_length=1, max_length=12000)
     direct: bool = False
+    thread_id: UUID | None = None
 
 
 class Edit(BaseModel):
@@ -45,6 +47,7 @@ def send(draft: Draft, request: Request):
     if not body:
         raise HTTPException(400, "Enter a message")
     with request.app.state.pool.connection() as db:
+        thread_id = resolve_thread(db, draft.thread_id)
         recipient = None
         if draft.direct and not load_message(db, draft.id):
             from .transfers import preferred_phone
@@ -52,10 +55,11 @@ def send(draft: Draft, request: Request):
             if not recipient:
                 raise HTTPException(409, "Pair a phone before sending")
         inserted = db.execute("""
-            INSERT INTO messages (id, device_id, body, recipient_id) VALUES (%s, %s, %s, %s)
+            INSERT INTO messages (id, device_id, body, recipient_id, thread_id) VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING RETURNING id
-        """, (draft.id, sender["id"], body, recipient)).fetchone()
+        """, (draft.id, sender["id"], body, recipient, thread_id)).fetchone()
         if inserted:
+            touch_thread(db, thread_id)
             record_change(db, draft.id)
         result = load_message(db, draft.id)
         if result["device_id"] != sender["id"] or result["body"] != body or result["attachment"]:
@@ -85,7 +89,7 @@ def edit(message_id: UUID, draft: Edit, request: Request):
 
 @router.get("/messages")
 def history(request: Request, before: str | None = None, around: UUID | None = None,
-            limit: int = Query(40, ge=1, le=100)):
+            thread_id: UUID | None = None, limit: int = Query(80, ge=1, le=120)):
     identity = require_session(request)
     access = (identity['id'], identity['id'])
     with request.app.state.pool.connection() as db:
@@ -93,25 +97,27 @@ def history(request: Request, before: str | None = None, around: UUID | None = N
             target = db.execute(FIELDS + ' WHERE m.id = %s AND ' + visible, (around, *access)).fetchone()
             if not target or target["deleted_at"]:
                 raise HTTPException(404, "Message is unavailable")
+            target_thread = target["thread_id"]
             key = (target["created_at"], around)
             older_limit = limit // 2
-            older = db.execute(FIELDS + ' WHERE ' + visible + """ AND m.deleted_at IS NULL AND (m.created_at, m.id) < (%s,%s)
-                ORDER BY m.created_at DESC, m.id DESC LIMIT %s""", (*access, *key, older_limit + 1)).fetchall()
+            older = db.execute(FIELDS + ' WHERE ' + visible + """ AND m.thread_id = %s AND m.deleted_at IS NULL AND (m.created_at, m.id) < (%s,%s)
+                ORDER BY m.created_at DESC, m.id DESC LIMIT %s""", (*access, target_thread, *key, older_limit + 1)).fetchall()
             newer_limit = limit - older_limit
-            newer = db.execute(FIELDS + ' WHERE ' + visible + """ AND m.deleted_at IS NULL AND (m.created_at, m.id) >= (%s,%s)
-                ORDER BY m.created_at, m.id LIMIT %s""", (*access, *key, newer_limit + 1)).fetchall()
+            newer = db.execute(FIELDS + ' WHERE ' + visible + """ AND m.thread_id = %s AND m.deleted_at IS NULL AND (m.created_at, m.id) >= (%s,%s)
+                ORDER BY m.created_at, m.id LIMIT %s""", (*access, target_thread, *key, newer_limit + 1)).fetchall()
             items = list(reversed(older[:older_limit])) + newer[:newer_limit]
             return {"items": items, "before": cursor(items[0]) if len(older) > older_limit else None,
-                    "has_newer": len(newer) > newer_limit}
-        params = list(access)
-        where = ' WHERE m.deleted_at IS NULL AND ' + visible
+                    "has_newer": len(newer) > newer_limit, "thread_id": str(target_thread)}
+        active_thread = resolve_thread(db, thread_id)
+        params = [*access, active_thread]
+        where = ' WHERE m.deleted_at IS NULL AND ' + visible + ' AND m.thread_id = %s'
         if before:
             params.extend(parse_cursor(before))
             where += " AND (m.created_at,m.id) < (%s,%s)"
         rows = db.execute(FIELDS + where + " ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
                           (*params, limit + 1)).fetchall()
         return {"items": list(reversed(rows[:limit])), "before": cursor(rows[limit - 1]) if len(rows) > limit else None,
-                "has_newer": False}
+                "has_newer": False, "thread_id": str(active_thread)}
 
 
 @router.get("/batches/{batch_id}")

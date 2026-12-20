@@ -1,14 +1,31 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
-import {api, ApiError, messageOrder, type Delta, type History, type Message, type Session} from '../../shared/api'
-import {hasPreloadedMessages, peekMessages, readMessages, readMeta, removeCached, updateMessages, writeMeta} from '../../shared/storage'
-import {apiOrigin, probeWithTimeout, saveHostOrigin, wsOrigin} from '../../../../android'
+import {api, ApiError, fileUrl, messageOrder, TEMP_THREAD_ID, type Delta, type History, type Message, type Session, type Thread} from '../../shared/api'
+import {hasPreloadedMessages, peekMessagesForThread, readMessages, readMessagesForThread, readMeta, removeCached, updateMessages, writeMeta} from '../../shared/storage'
+import {apiOrigin, isBundledAndroidApp, probeWithTimeout, saveHostOrigin, wsOrigin} from '../../../../android'
 import {cacheFile} from '../transfers/files'
+import {androidCachedPreviewUrl, warmPreviewUrls} from '../transfers/previewCache'
+
+const BUCKET_SIZE = 80
+const ANDROID_BUNDLED = isBundledAndroidApp()
+
+const DEFAULT_TEMP_THREAD: Thread = {
+  id: TEMP_THREAD_ID,
+  name: 'Temp',
+  is_default: true,
+  sort_order: 0,
+  created_at: new Date(0).toISOString(),
+  updated_at: new Date(0).toISOString(),
+  message_count: 0,
+  last_message_at: null,
+  last_preview: null,
+}
 
 function sameMessages(a: Message[], b: Message[]) {
   return a.length === b.length && a.every((m, i) =>
     m.id === b[i].id && m.body === b[i].body && m.delivered_at === b[i].delivered_at &&
     m.deleted_at === b[i].deleted_at && m.attachment?.has_preview === b[i].attachment?.has_preview &&
-    m.attachment?.width === b[i].attachment?.width && m.attachment?.height === b[i].attachment?.height)
+    m.attachment?.width === b[i].attachment?.width && m.attachment?.height === b[i].attachment?.height &&
+    (m.thread_id || TEMP_THREAD_ID) === (b[i].thread_id || TEMP_THREAD_ID))
 }
 
 function merge(items: Message[], additions: Message[], removed = new Set<string>()) {
@@ -17,8 +34,25 @@ function merge(items: Message[], additions: Message[], removed = new Set<string>
   return [...index.values()].sort(messageOrder)
 }
 
+function warmBucketPhotos(items: Message[]) {
+  const urls: {id: string; url: string}[] = []
+  for (let i = items.length - 1; i >= 0; i--) {
+    const att = items[i]?.attachment
+    if (!att || att.kind !== 'photo' || !att.has_preview) continue
+    urls.push({id: att.id, url: ANDROID_BUNDLED ? androidCachedPreviewUrl(att.id) : fileUrl(att.id, 'preview')})
+  }
+  if (urls.length) warmPreviewUrls(urls)
+}
+
+function threadOf(message: Message): string {
+  return message.thread_id || TEMP_THREAD_ID
+}
+
 export function useTimeline(session: Session, mobile: boolean, onUnauthorized: () => void) {
-  const [messages, setMessages] = useState<Message[]>(() => peekMessages())
+  const [activeThreadId, setActiveThreadIdState] = useState<string>(TEMP_THREAD_ID)
+  const activeThreadRef = useRef<string>(TEMP_THREAD_ID)
+  const [threads, setThreads] = useState<Thread[]>([DEFAULT_TEMP_THREAD])
+  const [messages, setMessages] = useState<Message[]>(() => peekMessagesForThread(TEMP_THREAD_ID, TEMP_THREAD_ID))
   const [cacheReady, setCacheReady] = useState(() => hasPreloadedMessages())
   const [before, setBefore] = useState<string | null>(null)
   const beforeRef = useRef<string | null>(null)
@@ -40,6 +74,10 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
   const seen = useRef(new Set<string>())
   const refreshRef = useRef(() => {})
 
+  // Keep one full older bucket preloaded in memory for zero-lag fast upward scrolling!
+  const prefetchedBucket = useRef<{threadId: string; forCursor: string; page: History} | null>(null)
+  const prefetchingCursor = useRef<string | null>(null)
+
   const autoCache = useCallback((items: Message[]) => {
     if (!mobile || !navigator.onLine || document.visibilityState !== 'visible') return
     const connection = (navigator as Navigator & {connection?: {type?: string; saveData?: boolean}}).connection
@@ -56,16 +94,104 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
     })()
   }, [mobile])
 
-  const reload = useCallback(async () => {
-    const page = await api<History>('/messages')
-    historyEpoch.current++
+  const loadThreads = useCallback(async () => {
+    try {
+      const list = await api<Thread[]>('/threads')
+      if (Array.isArray(list) && list.length) {
+        setThreads(list)
+        void writeMeta('threads:' + session.id, list).catch(() => {})
+        if (!list.some(t => t.id === activeThreadRef.current)) {
+          activeThreadRef.current = TEMP_THREAD_ID
+          setActiveThreadIdState(TEMP_THREAD_ID)
+        }
+      }
+    } catch {
+      // Keep cached threads when offline
+    }
+  }, [session.id])
+
+  const schedulePrefetch = useCallback((threadId: string, nextCursor: string | null, epoch: number) => {
+    if (!nextCursor || prefetchingCursor.current === threadId + '|' + nextCursor) return
+    if (prefetchedBucket.current?.threadId === threadId && prefetchedBucket.current.forCursor === nextCursor) return
+    const key = threadId + '|' + nextCursor
+    prefetchingCursor.current = key
+    void api<History>(`/messages?thread_id=${encodeURIComponent(threadId)}&limit=${BUCKET_SIZE}&before=${encodeURIComponent(nextCursor)}`)
+      .then(page => {
+        if (epoch !== historyEpoch.current || activeThreadRef.current !== threadId) return
+        prefetchedBucket.current = {threadId, forCursor: nextCursor, page}
+        warmBucketPhotos(page.items)
+        void updateMessages(page.items).catch(() => {})
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (prefetchingCursor.current === key) prefetchingCursor.current = null
+      })
+  }, [])
+
+  const reload = useCallback(async (targetThread?: string) => {
+    const threadId = targetThread ?? activeThreadRef.current
+    const page = await api<History>(`/messages?thread_id=${encodeURIComponent(threadId)}&limit=${BUCKET_SIZE}`)
+    if (activeThreadRef.current !== threadId) return
+    const epoch = ++historyEpoch.current
+    prefetchedBucket.current = null
+    prefetchingCursor.current = null
     browsing.current = false
     setHasNewer(false)
     updateBefore(page.before)
     setMessages(prev => sameMessages(prev, page.items) ? prev : page.items)
     await updateMessages(page.items).catch(() => {})
+    warmBucketPhotos(page.items)
     autoCache(page.items.slice().reverse())
-  }, [autoCache])
+    if (page.before) schedulePrefetch(threadId, page.before, epoch)
+  }, [autoCache, schedulePrefetch, updateBefore])
+
+  const setActiveThread = useCallback((threadId: string) => {
+    if (threadId === activeThreadRef.current) return
+    activeThreadRef.current = threadId
+    historyEpoch.current++
+    prefetchedBucket.current = null
+    prefetchingCursor.current = null
+    browsing.current = false
+    setHasNewer(false)
+    updateBefore(null)
+    setActiveThreadIdState(threadId)
+    const cached = peekMessagesForThread(threadId, TEMP_THREAD_ID)
+    setMessages(cached)
+    void readMessagesForThread(threadId, TEMP_THREAD_ID).then(items => {
+      if (activeThreadRef.current === threadId) {
+        setMessages(prev => sameMessages(prev, items) ? prev : items)
+        warmBucketPhotos(items)
+      }
+    }).catch(() => {})
+    void reload(threadId).catch(() => {})
+  }, [reload, updateBefore])
+
+  const createThread = useCallback(async (name: string): Promise<Thread> => {
+    const created = await api<Thread>('/threads', 'POST', {name: name.trim()})
+    await loadThreads()
+    setActiveThread(created.id)
+    return created
+  }, [loadThreads, setActiveThread])
+
+  const renameThread = useCallback(async (threadId: string, name: string): Promise<Thread> => {
+    const updated = await api<Thread>('/threads/' + encodeURIComponent(threadId), 'PATCH', {name: name.trim()})
+    await loadThreads()
+    return updated
+  }, [loadThreads])
+
+  const deleteThread = useCallback(async (threadId: string): Promise<void> => {
+    await api('/threads/' + encodeURIComponent(threadId), 'DELETE')
+    await loadThreads()
+    if (activeThreadRef.current === threadId) {
+      setActiveThread(TEMP_THREAD_ID)
+    }
+  }, [loadThreads, setActiveThread])
+
+  useEffect(() => {
+    void readMeta<Thread[]>('threads:' + session.id).then(saved => {
+      if (Array.isArray(saved) && saved.length) setThreads(saved)
+    }).catch(() => {})
+  }, [session.id])
 
   useEffect(() => {
     let alive = true
@@ -101,10 +227,11 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
           cursor.current = (await readMeta<number>('sync:' + session.id).catch(() => undefined)) ?? baseline.cursor
           if (cursor.current > baseline.cursor) cursor.current = baseline.cursor
           if (!alive) return
-          await reload()
+          await Promise.all([loadThreads(), reload()])
           initial = false
         }
         let more: boolean
+        let sawAnyChange = false
         do {
           const delta: Delta = await probeWithTimeout(
             signal => api<Delta>('/sync?after=' + cursor.current, 'GET', undefined, signal, 2500),
@@ -121,21 +248,30 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
             }
           }
           if (valid.length || removed.length) {
+            sawAnyChange = true
             setRevision(value => value + 1)
             if ([...changes.values()].some(message => message?.attachment)) setFileRevision(value => value + 1)
-            setMessages(items => merge(items, valid.filter(message => {
-              const index = items.findIndex(item => item.id === message.id)
-              if (index >= 0) return true
-              if (browsing.current) return !!items.length && messageOrder(message, items[0]) >= 0 && messageOrder(message, items[items.length - 1]) <= 0
-              return !beforeRef.current || !items.length || messageOrder(message, items[0]) >= 0
-            }), new Set(removed)))
+            const activeId = activeThreadRef.current
+            const forActive = valid.filter(message => threadOf(message) === activeId)
+            if (forActive.length || removed.length) {
+              setMessages(items => merge(items, forActive.filter(message => {
+                const index = items.findIndex(item => item.id === message.id)
+                if (index >= 0) return true
+                if (browsing.current) return !!items.length && messageOrder(message, items[0]) >= 0 && messageOrder(message, items[items.length - 1]) <= 0
+                return !beforeRef.current || !items.length || messageOrder(message, items[0]) >= 0
+              }), new Set(removed)))
+            }
             await updateMessages(valid, removed).catch(() => {})
-            if (!browsing.current) autoCache(valid.slice().reverse())
+            if (!browsing.current && forActive.length) {
+              warmBucketPhotos(forActive)
+              autoCache(forActive.slice().reverse())
+            }
           }
           cursor.current = delta.cursor
           await writeMeta('sync:' + session.id, delta.cursor).catch(() => {})
           more = delta.more
         } while (more && alive)
+        if (sawAnyChange) void loadThreads()
         if (alive) {
           isOnline = true
           lastAlive = Date.now()
@@ -155,7 +291,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
         if (!(error instanceof ApiError)) native?.discoverHost?.(wsOrigin().replace(/^wss:/, 'https:'))
         if (error instanceof ApiError && error.status === 401) onUnauthorized()
         else if (initial) {
-          const last = await readMessages().catch(() => [])
+          const last = await readMessagesForThread(activeThreadRef.current, TEMP_THREAD_ID).catch(() => [])
           if (alive) {
             setCacheReady(true)
             setMessages(prev => sameMessages(prev, last) ? prev : last)
@@ -174,7 +310,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
       if (!socket || socket.readyState > WebSocket.OPEN) {
         socket = new WebSocket(wsOrigin() + '/api/events')
         socket.onopen = () => { wsBackoff = 1000; lastAlive = Date.now() }
-        socket.onmessage = () => { lastAlive = Date.now(); void refresh() }
+        socket.onmessage = () => { lastAlive = Date.now(); void refresh(); void loadThreads() }
         socket.onerror = () => {
           socket?.close()
         }
@@ -219,10 +355,14 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
       }
     }, 1000)
     if (!hasPreloadedMessages()) {
-      void readMessages().then(last => {
+      void readMessages().then(all => {
         if (!alive) return
         setCacheReady(true)
-        if (initial && last.length) setMessages(prev => sameMessages(prev, last) ? prev : last)
+        const scoped = all.filter(m => threadOf(m) === activeThreadRef.current)
+        if (initial && scoped.length) {
+          setMessages(prev => sameMessages(prev, scoped) ? prev : scoped)
+          warmBucketPhotos(scoped)
+        }
       }).catch(() => { if (alive) setCacheReady(true) })
     }
     connect()
@@ -237,60 +377,102 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
       window.removeEventListener('offline', offline)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [autoCache, onUnauthorized, reload, session.id])
+  }, [autoCache, loadThreads, onUnauthorized, reload, session.id])
 
-  const loadOlder = async () => {
-    if (!before || olderLoading || !connected) return
+  const loadOlder = useCallback(async () => {
+    const currentCursor = beforeRef.current
+    const threadId = activeThreadRef.current
+    if (!currentCursor || olderLoading || !connected) return
     const epoch = historyEpoch.current
+
+    // Fast path: consume already-prefetched bucket synchronously with zero network wait!
+    const ready = prefetchedBucket.current
+    if (ready && ready.threadId === threadId && ready.forCursor === currentCursor) {
+      prefetchedBucket.current = null
+      setMessages(items => merge(items, ready.page.items))
+      updateBefore(ready.page.before)
+      if (ready.page.before) schedulePrefetch(threadId, ready.page.before, epoch)
+      return
+    }
+
     setOlderLoading(true)
     try {
-      const page = await api<History>('/messages?before=' + encodeURIComponent(before))
-      if (epoch !== historyEpoch.current) return
+      const page = await api<History>(`/messages?thread_id=${encodeURIComponent(threadId)}&limit=${BUCKET_SIZE}&before=${encodeURIComponent(currentCursor)}`)
+      if (epoch !== historyEpoch.current || activeThreadRef.current !== threadId) return
       setMessages(items => merge(items, page.items))
       updateBefore(page.before)
+      warmBucketPhotos(page.items)
       await updateMessages(page.items).catch(() => {})
+      if (page.before) schedulePrefetch(threadId, page.before, epoch)
     } catch {
       if (epoch === historyEpoch.current) setHistoryError('Could not load older messages. Scroll up to retry.')
     }
     finally { setOlderLoading(false) }
-  }
-  const jump = async (id: string, signal?: AbortSignal) => {
+  }, [connected, olderLoading, schedulePrefetch, updateBefore])
+
+  const jump = useCallback(async (id: string, signal?: AbortSignal) => {
     if (!connected) {
       const cached = await readMessages()
       signal?.throwIfAborted()
-      const index = cached.findIndex(message => message.id === id)
-      if (index < 0) throw new Error('Reconnect to open this message in chat.')
+      const found = cached.find(message => message.id === id)
+      if (!found) throw new Error('Reconnect to open this message in chat.')
+      const targetThread = threadOf(found)
+      activeThreadRef.current = targetThread
+      setActiveThreadIdState(targetThread)
       historyEpoch.current++
-      setMessages(cached)
+      prefetchedBucket.current = null
+      setMessages(cached.filter(m => threadOf(m) === targetThread))
       updateBefore(null)
       setHasNewer(true)
       browsing.current = true
       return
     }
-    const page = await api<History>('/messages?around=' + encodeURIComponent(id), 'GET', undefined, signal)
+    const page = await api<History & {thread_id?: string}>('/messages?around=' + encodeURIComponent(id) + `&limit=${BUCKET_SIZE}`, 'GET', undefined, signal)
     signal?.throwIfAborted()
-    historyEpoch.current++
+    const targetThread = page.thread_id || TEMP_THREAD_ID
+    activeThreadRef.current = targetThread
+    setActiveThreadIdState(targetThread)
+    const epoch = ++historyEpoch.current
+    prefetchedBucket.current = null
     browsing.current = page.has_newer
     setHasNewer(page.has_newer)
     updateBefore(page.before)
     setMessages(prev => sameMessages(prev, page.items) ? prev : page.items)
+    warmBucketPhotos(page.items)
     await updateMessages(page.items).catch(() => {})
-  }
+    if (page.before) schedulePrefetch(targetThread, page.before, epoch)
+  }, [connected, schedulePrefetch, updateBefore])
+
   const add = useCallback((message: Message) => {
+    if (threadOf(message) !== activeThreadRef.current) {
+      void updateMessages([message]).catch(() => {})
+      void loadThreads()
+      return
+    }
     if (browsing.current) void reload().catch(() => {})
     else setMessages(items => merge(items, [message]))
     void updateMessages([message]).catch(() => {})
-  }, [reload])
-  const replace = (previous: Message, message: Message) => {
+    void loadThreads()
+  }, [loadThreads, reload])
+
+  const replace = useCallback((previous: Message, message: Message) => {
     setMessages(items => items.map(item => item.id === message.id && item.body === previous.body ? message : item))
     refreshRef.current()
-  }
-  const discard = (message: Message) => {
+  }, [])
+
+  const discard = useCallback((message: Message) => {
     setMessages(items => items.filter(item => item.id !== message.id))
     void updateMessages([], [message.id]).catch(() => {})
     if (message.attachment) void removeCached(message.attachment.id).catch(() => {})
-  }
+    void loadThreads()
+  }, [loadThreads])
+
   const retry = useCallback(() => refreshRef.current(), [])
-  return {messages, before, connected, loading, cacheReady, historyError, olderLoading, hasNewer, loadOlder, jump,
-    add, replace, discard, reload, revision, fileRevision, retry}
+  const activeThread = threads.find(t => t.id === activeThreadId) ?? DEFAULT_TEMP_THREAD
+
+  return {
+    messages, before, connected, loading, cacheReady, historyError, olderLoading, hasNewer,
+    loadOlder, jump, add, replace, discard, reload, revision, fileRevision, retry,
+    threads, activeThreadId, activeThread, setActiveThread, createThread, renameThread, deleteThread,
+  }
 }

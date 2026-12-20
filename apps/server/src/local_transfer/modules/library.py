@@ -65,9 +65,12 @@ def library_archive_day(day: date, request: Request):
 def search(request: Request, q: str = Query("", max_length=200), kind: str | None = None,
            from_date: date | None = None, until_date: date | None = None,
            before: str | None = None, limit: int = Query(50, ge=1, le=100), files_only: bool = False,
-           literal: bool = False):
+           literal: bool = False, thread_id: UUID | None = None):
     device = require_session(request)
     clauses, params = ['m.deleted_at IS NULL', visible], [device['id'], device['id']]
+    if thread_id:
+        clauses.append("m.thread_id = %s")
+        params.append(thread_id)
     if files_only:
         clauses.append("a.id IS NOT NULL")
     if q.strip():

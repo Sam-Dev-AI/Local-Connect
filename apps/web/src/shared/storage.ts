@@ -41,6 +41,13 @@ export async function readMessages() {
   messagesPreloaded = true
   return items
 }
+export function peekMessagesForThread(threadId: string, fallbackDefaultId: string): Message[] {
+  return cachedMessages.filter(m => (m.thread_id || fallbackDefaultId) === threadId)
+}
+export async function readMessagesForThread(threadId: string, fallbackDefaultId: string) {
+  const all = await readMessages()
+  return all.filter(m => (m.thread_id || fallbackDefaultId) === threadId)
+}
 export async function updateMessages(items: Message[], removed: string[] = []) {
   const tx = (await database()).transaction('messages', 'readwrite')
   for (const item of items) await tx.store.put(item)
