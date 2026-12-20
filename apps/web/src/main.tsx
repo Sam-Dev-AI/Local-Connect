@@ -1,7 +1,7 @@
 import {Suspense, lazy, useCallback, useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {AnimatePresence, MotionConfig, motion} from 'framer-motion'
-import {ArrowDownUp, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
+import {ArrowDownUp, Check, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
 import {useDelivery} from './features/transfers/Delivery'
 import {AndroidUpdate} from './features/connection/AndroidUpdate'
 import {Chat} from './features/chat/Chat'
@@ -14,7 +14,7 @@ const Library = lazy(() => import('./features/library/Library').then(m => ({defa
 import {useTimeline} from './features/chat/useTimeline'
 import {api, ApiError, type Session, type Thread} from './shared/api'
 import {clearPrivateStorage, readMessages, readMeta, savedSession, writeMeta} from './shared/storage'
-import {isBundledAndroidApp, probeWithTimeout, saveHostOrigin, savedHostOrigin} from '../../android'
+import {isBundledAndroidApp, nativeBridge, probeWithTimeout, saveHostOrigin, savedHostOrigin, type ParsedPairing, type RouteKind} from '../../android'
 import {useInstallPrompt} from './shared/useInstallPrompt'
 import './styles.css'
 
@@ -26,10 +26,12 @@ const nav = [
   {id: 'trash', label: 'Trash', icon: Trash2},
 ] as const
 
-function Frame({page, setPage, session, connected, searchOpen, onSearch, threads, activeThread, onSelectThread, onOpenThreads, onRenameThread, onDeleteThread, onSearchInThread, notify, children}: {
+function Frame({page, setPage, session, connected, route, rttMs, searchOpen, onSearch, threads, activeThread, onSelectThread, onOpenThreads, onCreateThread, onRenameThread, onDeleteThread, onSearchInThread, notify, children}: {
   page: Page; setPage: (page: Page) => void; session: Session | null; connected: boolean; children: React.ReactNode
+  route?: RouteKind; rttMs?: number | null
   searchOpen?: boolean; onSearch?: () => void
   threads?: Thread[]; activeThread?: Thread; onSelectThread?: (id: string) => void; onOpenThreads?: () => void
+  onCreateThread?: (name: string) => Promise<void>
   onRenameThread?: (id: string, name: string) => Promise<void>; onDeleteThread?: (thread: Thread) => void
   onSearchInThread?: (id: string) => void; notify?: (message: string) => void
 }) {
@@ -41,6 +43,10 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, threads
     } catch {}
     return matchMedia('(max-width: 960px)').matches
   })
+  const [addingChat, setAddingChat] = useState(false)
+  const [newChatName, setNewChatName] = useState('')
+  const [creatingChat, setCreatingChat] = useState(false)
+  const [newChatError, setNewChatError] = useState('')
   const androidApp = isBundledAndroidApp()
   const DeviceIcon = session?.is_owner ? Laptop : Smartphone
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose
@@ -50,6 +56,28 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, threads
     const next = !collapsed
     setCollapsed(next)
     try { localStorage.setItem('lt.sidebarCollapsed', String(next)) } catch {}
+  }
+
+  async function submitSidebarNewChat(event: React.FormEvent) {
+    event.preventDefault()
+    const trimmed = newChatName.trim()
+    if (!trimmed) {
+      setNewChatError('Enter a chat name')
+      return
+    }
+    if (!onCreateThread || creatingChat) return
+    setCreatingChat(true)
+    setNewChatError('')
+    try {
+      await onCreateThread(trimmed)
+      setNewChatName('')
+      setAddingChat(false)
+      setPage('chat')
+    } catch (error) {
+      setNewChatError((error as Error).message || 'Could not create chat')
+    } finally {
+      setCreatingChat(false)
+    }
   }
 
   return <div className={'layout' + (collapsed ? ' sidebar-collapsed' : '')}>
@@ -66,8 +94,63 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, threads
         <div className="sidebar-threads">
           <div className="sidebar-threads-head">
             <span>Chats</span>
-            {onOpenThreads && <button type="button" className="icon-button" aria-label="Manage or create chats" title="New or manage chats" onClick={onOpenThreads}><Plus size={15}/></button>}
+            {(onCreateThread || onOpenThreads) && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={addingChat ? 'Cancel new chat' : 'New chat'}
+                title={addingChat ? 'Cancel new chat' : 'New chat'}
+                onClick={() => {
+                  if (onCreateThread) {
+                    setAddingChat(open => {
+                      const next = !open
+                      if (!next) { setNewChatName(''); setNewChatError('') }
+                      return next
+                    })
+                  } else {
+                    onOpenThreads?.()
+                  }
+                }}>
+                {addingChat ? <X size={15}/> : <Plus size={15}/>}
+              </button>
+            )}
           </div>
+          {addingChat && onCreateThread && (
+            <div className="sidebar-new-chat">
+              <form className="thread-rename-form compact" onSubmit={submitSidebarNewChat}>
+                <input
+                  type="text"
+                  value={newChatName}
+                  maxLength={60}
+                  autoFocus
+                  autoComplete="off"
+                  enterKeyHint="done"
+                  disabled={creatingChat}
+                  placeholder="New chat name…"
+                  aria-label="New chat name"
+                  onChange={event => { setNewChatName(event.target.value); if (newChatError) setNewChatError('') }}
+                  onKeyDown={event => {
+                    if (event.key === 'Escape') {
+                      setAddingChat(false)
+                      setNewChatName('')
+                      setNewChatError('')
+                    }
+                  }}
+                />
+                <button type="submit" className="icon-button" disabled={creatingChat} aria-label="Create chat">
+                  {creatingChat ? <LoaderCircle className="spin" size={14}/> : <Check size={15}/>}
+                </button>
+                <button type="button" className="icon-button" aria-label="Cancel" onClick={() => {
+                  setAddingChat(false)
+                  setNewChatName('')
+                  setNewChatError('')
+                }}>
+                  <X size={15}/>
+                </button>
+              </form>
+              {newChatError && <p className="thread-error sidebar-thread-error" role="alert">{newChatError}</p>}
+            </div>
+          )}
           <div className="sidebar-threads-list">
             {threads.map(thread => (
               <ChatRowMenu
@@ -115,14 +198,20 @@ function Frame({page, setPage, session, connected, searchOpen, onSearch, threads
             aria-label="Search chat" aria-expanded={searchOpen} aria-controls={searchOpen ? 'chat-search' : undefined}
             onClick={onSearch}><Search size={20}/></button>}
           {androidApp && <AndroidUpdate sessionId={session?.id}/>}
-          {session && !session.is_owner && (
-            <button type="button" className={'host-status ' + (connected ? 'online' : 'offline')}
-              title={connected ? 'Connected to host' : 'Not connected to host'}
-              aria-label={connected ? 'Connected to host' : 'Not connected to host'}
-              onClick={() => setPage('connection')}>
-              <span className="host-status-dot" aria-hidden="true"/>
-            </button>
-          )}
+          {session && !session.is_owner && (() => {
+            const activeRouteKind = connected ? (route === 'remote' ? 'remote' : 'lan') : 'offline'
+            const routeText = activeRouteKind === 'lan' ? 'LAN' : activeRouteKind === 'remote' ? 'Remote' : 'Offline'
+            const rttText = connected && rttMs !== null && rttMs !== undefined ? ` · ${rttMs} ms` : ''
+            const label = connected ? `Connected to host (${routeText}${rttText})` : 'Not connected to host'
+            return (
+              <button type="button" className={'host-status ' + (connected ? 'online ' + activeRouteKind : 'offline')}
+                title={label}
+                aria-label={label}
+                onClick={() => setPage('connection')}>
+                <span className="host-status-dot" aria-hidden="true"/>
+              </button>
+            )
+          })()}
         </div>
       </header>
       {children}
@@ -198,12 +287,14 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
     setFocus(null)
     setSearchOpen(true)
   }
-  return <Frame page={page} setPage={choose} session={session} connected={timeline.connected} searchOpen={searchOpen}
+  return <Frame page={page} setPage={choose} session={session} connected={timeline.connected}
+    route={timeline.route} rttMs={timeline.rttMs} searchOpen={searchOpen}
     onSearch={() => setSearchOpen(open => !open)}
     threads={timeline.threads}
     activeThread={timeline.activeThread}
     onSelectThread={timeline.setActiveThread}
     onOpenThreads={() => setThreadsOpen(true)}
+    onCreateThread={async name => { await timeline.createThread(name); setPage('chat'); setToast('Created chat "' + name.trim() + '"') }}
     onRenameThread={async (id, name) => { await timeline.renameThread(id, name); setToast('Renamed chat') }}
     onDeleteThread={thread => setDeleteThreadTarget(thread)}
     onSearchInThread={searchInThread}
@@ -224,7 +315,7 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
     </div>
     <div className={'tab-panel' + (page === 'connection' ? ' active' : '')} aria-hidden={page !== 'connection'}>
       <Suspense fallback={null}>
-        <Connection session={session} connected={timeline.connected} notice="" retry={timeline.retry} onChat={() => choose('chat')}/>
+        <Connection session={session} connected={timeline.connected} route={timeline.route} rttMs={timeline.rttMs} notice="" retry={timeline.retry} onChat={() => choose('chat')}/>
       </Suspense>
     </div>
     <div className={'tab-panel' + (page === 'library' ? ' active' : '')} aria-hidden={page !== 'library'}>
@@ -296,9 +387,28 @@ function readLaunchTokens() {
   const hash = new URLSearchParams(location.hash.slice(1))
   const search = new URLSearchParams(location.search)
   const originParam = search.get('origin')
-  if (originParam) saveHostOrigin(originParam)
-  const tokens = {owner: hash.get('owner'), pair: hash.get('pair') || search.get('pair')}
-  if (tokens.owner || tokens.pair || originParam) history.replaceState(null, '', location.pathname)
+  const remoteParam = hash.get('remote') || search.get('remote')
+  const pinParam = hash.get('pin') || search.get('pin')
+  const dkParam = hash.get('dk') || search.get('dk')
+  const sidParam = hash.get('sid') || search.get('sid')
+  const pairParam = hash.get('pair') || search.get('pair')
+  if (originParam) {
+    saveHostOrigin(originParam)
+    if (pairParam && (pinParam || dkParam || remoteParam)) {
+      nativeBridge()?.setPairingExtended?.(
+        originParam,
+        remoteParam ?? '',
+        pinParam ?? '',
+        dkParam ?? '',
+        sidParam ?? '',
+        pairParam,
+      )
+    }
+  }
+  const tokens = {owner: hash.get('owner'), pair: pairParam}
+  if (tokens.owner || tokens.pair || originParam || remoteParam || pinParam || dkParam || sidParam) {
+    history.replaceState(null, '', location.pathname)
+  }
   return tokens
 }
 
@@ -317,10 +427,25 @@ function App() {
       setTokens(next)
     }
     function onPairEvent(event: Event) {
-      const detail = (event as CustomEvent<{origin: string; pairToken: string | null; pin?: string | null}>).detail
+      const detail = (event as CustomEvent<ParsedPairing>).detail
       if (!detail?.origin) return
-      const native = (window as Window & {LocalTransferHost?: {setPairing?: (origin: string, pin: string) => void}}).LocalTransferHost
-      if (detail.pin && detail.pairToken) native?.setPairing?.(detail.origin, detail.pin)
+      const native = nativeBridge()
+      if (detail.pairToken && (detail.pin || detail.dk || detail.remote)) {
+        if (native?.setPairingExtended) {
+          native.setPairingExtended(
+            detail.origin,
+            detail.remote ?? '',
+            detail.pin ?? '',
+            detail.dk ?? '',
+            detail.sid ?? '',
+            detail.pairToken,
+          )
+        } else if (detail.pin) {
+          native?.setPairing?.(detail.origin, detail.pin)
+        }
+      } else if (detail.pin && detail.pairToken) {
+        native?.setPairing?.(detail.origin, detail.pin)
+      }
       saveHostOrigin(detail.origin)
       setRetry(value => detail.pairToken ? 0 : value + 1)
       setTokens({owner: null, pair: detail.pairToken})
@@ -333,6 +458,7 @@ function App() {
     }
   }, [])
   const unauthorized = useCallback(() => {
+    nativeBridge()?.clearAuth?.()
     setSession(null)
     setNotice('This session ended. Open the launcher on your laptop or scan a new QR code on your phone.')
     void clearPrivateStorage().catch(() => {})
@@ -352,17 +478,40 @@ function App() {
       }
       try {
         const url = tokens.owner ? '/owner' : '/pairings/redeem'
-        const signed = token
-          ? await probeWithTimeout(signal => api<Session>(url, 'POST', {token}, signal, 4000), 4000)
-          : await probeWithTimeout(signal => api<Session>('/session', 'GET', undefined, signal, 1500), 1500)
+        const useBearer = !tokens.owner && isBundledAndroidApp()
+        const redeemBody = useBearer ? {token, permanent: true, auth_kind: 'bearer'} : {token}
+        let signed: Session
+        if (token) {
+          try {
+            signed = await probeWithTimeout(signal => api<Session>(url, 'POST', redeemBody, signal, 4000), 4000)
+          } catch (firstError) {
+            const remoteFallback = !tokens.owner ? (nativeBridge()?.remoteOrigin?.() ?? '') : ''
+            if (!(firstError instanceof ApiError) && remoteFallback && remoteFallback !== savedHostOrigin()) {
+              saveHostOrigin(remoteFallback)
+              nativeBridge()?.tryHostAddress?.(remoteFallback)
+              signed = await probeWithTimeout(signal => api<Session>(url, 'POST', redeemBody, signal, 5000), 5000)
+            } else {
+              throw firstError
+            }
+          }
+        } else {
+          signed = await probeWithTimeout(signal => api<Session>('/session', 'GET', undefined, signal, 1500), 1500)
+        }
+        if (signed.token) {
+          nativeBridge()?.setBearerToken?.(signed.token)
+        }
+        const {token: _omit, ...cleanSession} = signed
         if (!isBundledAndroidApp()) saveHostOrigin(location.origin)
         const previous = await savedSession().catch(() => null)
-        if (previous && previous.id !== signed.id) await clearPrivateStorage().catch(() => {})
-        await writeMeta('session', signed).catch(() => {})
+        if (previous && previous.id !== cleanSession.id) await clearPrivateStorage().catch(() => {})
+        await writeMeta('session', cleanSession).catch(() => {})
         if (!live) return
         setInitialPage(tokens.owner && retry === 0 ? 'connection' : 'chat')
-        setSession(signed)
+        setSession(cleanSession)
         setNotice('')
+        if (token && !tokens.owner && isBundledAndroidApp()) {
+          nativeBridge()?.raceRoute?.()
+        }
       } catch (error) {
         if (!live) return
         if (error instanceof ApiError) {

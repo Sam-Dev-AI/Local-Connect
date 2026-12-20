@@ -39,9 +39,49 @@ export function savedHostOrigin(): string | null {
   }
 }
 
+export type RouteKind = 'lan' | 'remote' | 'offline'
+
+export type NativeBridge = {
+  verifiedOrigin?: () => string
+  lanOrigin?: () => string
+  remoteOrigin?: () => string
+  activeRoute?: () => string
+  routeRttMs?: () => number
+  bearerToken?: () => string
+  setBearerToken?: (token: string) => void
+  clearAuth?: () => void
+  setPairing?: (origin: string, pin: string) => void
+  setPairingExtended?: (
+    lanUrl: string,
+    remoteUrl: string,
+    pin: string,
+    discoveryKey: string,
+    serverId: string,
+    pairToken: string,
+  ) => void
+  raceRoute?: () => void
+  discoverHost?: (origin: string) => void
+  tryHostAddress?: (origin: string) => void
+}
+
+export function nativeBridge(): NativeBridge | undefined {
+  if (typeof window === 'undefined') return undefined
+  return (window as Window & {LocalTransferHost?: NativeBridge}).LocalTransferHost
+}
+
+export function activeRoute(): RouteKind {
+  const raw = nativeBridge()?.activeRoute?.()
+  if (raw === 'lan' || raw === 'remote' || raw === 'offline') return raw
+  return isBundledAndroidApp() ? 'offline' : 'lan'
+}
+
+export function routeRttMs(): number | null {
+  const raw = nativeBridge()?.routeRttMs?.()
+  return typeof raw === 'number' && raw >= 0 ? raw : null
+}
+
 export function apiOrigin(): string {
-  const native = (window as Window & {LocalTransferHost?: {verifiedOrigin?: () => string}}).LocalTransferHost
-  const discovered = native?.verifiedOrigin?.()
+  const discovered = nativeBridge()?.verifiedOrigin?.()
   if (discovered && isBundledAndroidApp()) return discovered
   if (!isBundledAndroidApp()) return ''
   return savedHostOrigin() ?? ''
@@ -56,7 +96,16 @@ export function wsOrigin(): string {
   return protocol + '//' + location.host
 }
 
-export function parsePairingInput(raw: string): {origin: string; pairToken: string | null; pin: string | null} | null {
+export type ParsedPairing = {
+  origin: string
+  pairToken: string | null
+  pin: string | null
+  remote: string | null
+  dk: string | null
+  sid: string | null
+}
+
+export function parsePairingInput(raw: string): ParsedPairing | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   try {
@@ -65,14 +114,28 @@ export function parsePairingInput(raw: string): {origin: string; pairToken: stri
       const nested = parsed.searchParams.get('url')
       if (nested) return parsePairingInput(nested)
       const origin = parsed.searchParams.get('origin')
-      const token = parsed.searchParams.get('pair')
-      if (origin) return {origin: new URL(origin).origin, pairToken: token, pin: parsed.searchParams.get('pin')}
+      if (origin) {
+        return {
+          origin: new URL(origin).origin,
+          pairToken: parsed.searchParams.get('pair'),
+          pin: parsed.searchParams.get('pin'),
+          remote: parsed.searchParams.get('remote'),
+          dk: parsed.searchParams.get('dk'),
+          sid: parsed.searchParams.get('sid'),
+        }
+      }
     }
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : 'https://' + trimmed
     const url = new URL(normalized)
     const hash = new URLSearchParams(url.hash.slice(1))
-    const pairToken = hash.get('pair') || url.searchParams.get('pair')
-    return {origin: url.origin, pairToken, pin: hash.get('pin') || url.searchParams.get('pin')}
+    return {
+      origin: url.origin,
+      pairToken: hash.get('pair') || url.searchParams.get('pair'),
+      pin: hash.get('pin') || url.searchParams.get('pin'),
+      remote: hash.get('remote') || url.searchParams.get('remote'),
+      dk: hash.get('dk') || url.searchParams.get('dk'),
+      sid: hash.get('sid') || url.searchParams.get('sid'),
+    }
   } catch {
     return null
   }

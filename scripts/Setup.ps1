@@ -1,4 +1,4 @@
-param([switch]$InstallWindowsCertificate)
+param([switch]$InstallWindowsCertificate, [switch]$InstallTailscale)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $runtime = Join-Path $env:LOCALAPPDATA 'LocalTransfer'
@@ -49,4 +49,13 @@ if ($InstallWindowsCertificate) {
     $certificate = Join-Path $runtime 'caddy/pki/authorities/local/root.crt'
     if (!(Test-Path $certificate)) { throw 'Start Local Transfer once to generate the laptop certificate, then run scripts/Trust-Host.ps1.' }
     Invoke-Checked -Program 'certutil.exe' -Arguments @('-user', '-addstore', 'Root', $certificate)
+}
+
+$tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+if (!(Test-Path $tailscaleExe) -and !(Get-Command tailscale -ErrorAction SilentlyContinue)) {
+    if ($InstallTailscale) {
+        Invoke-Checked -Program 'winget.exe' -Arguments @('install', '--id', 'Tailscale.Tailscale', '--exact', '--accept-package-agreements', '--accept-source-agreements', '--silent')
+    } else {
+        Write-Host 'Optional: install Tailscale for anywhere remote access with: winget install --id Tailscale.Tailscale --exact'
+    }
 }

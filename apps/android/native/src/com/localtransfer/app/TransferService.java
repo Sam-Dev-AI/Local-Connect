@@ -494,8 +494,13 @@ public class TransferService extends Service {
                         updateState(job, "attention", error.getMessage());
                     }
                 } catch (IOException error) {
-                    String found = NativeHost.discover(this, origin);
-                    if (found != null) origin = found;
+                    NativeHost.RouteResult raced = NativeHost.raceRoutes(this, true);
+                    if (raced != null && raced.origin != null && !raced.origin.isEmpty()) {
+                        origin = raced.origin;
+                    } else {
+                        String found = NativeHost.discover(this, origin);
+                        if (found != null) origin = found;
+                    }
                     updateState(job, "waiting", null);
                     offlineRetries++;
                     if (offlineRetries >= MAX_OFFLINE_RETRIES && !hasStaging()) {

@@ -14,6 +14,12 @@ export {
   apiOrigin,
   wsOrigin,
   parsePairingInput,
+  activeRoute,
+  routeRttMs,
+  nativeBridge,
+  type RouteKind,
+  type ParsedPairing,
+  type NativeBridge,
 } from './src/fastConnect'
 export {
   ensureDefaultLibraryFolders,

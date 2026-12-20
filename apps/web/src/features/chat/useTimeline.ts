@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
 import {api, ApiError, fileUrl, messageOrder, TEMP_THREAD_ID, type Delta, type History, type Message, type Session, type Thread} from '../../shared/api'
 import {hasPreloadedMessages, peekMessagesForThread, readMessages, readMessagesForThread, readMeta, removeCached, updateMessages, writeMeta} from '../../shared/storage'
-import {apiOrigin, isBundledAndroidApp, probeWithTimeout, saveHostOrigin, wsOrigin} from '../../../../android'
+import {activeRoute, apiOrigin, isBundledAndroidApp, nativeBridge, probeWithTimeout, routeRttMs, saveHostOrigin, wsOrigin, type RouteKind} from '../../../../android'
 import {cacheFile} from '../transfers/files'
 import {androidCachedPreviewUrl, clearFailedWarms, warmPreviewUrls} from '../transfers/previewCache'
 
@@ -61,6 +61,8 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
     setBefore(value)
   }, [])
   const [connected, setConnected] = useState(false)
+  const [route, setRoute] = useState<RouteKind>(() => activeRoute())
+  const [rttMs, setRttMs] = useState<number | null>(() => routeRttMs())
   const [loading, setLoading] = useState(true)
   const [historyError, setHistoryError] = useState('')
   const [olderLoading, setOlderLoading] = useState(false)
@@ -214,6 +216,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
     let initial = true
     let isOnline = false
     let socket: WebSocket | undefined
+    let socketOrigin = ''
     let retryTimer: number | undefined
     let fallbackTimer: number | undefined
     let wsBackoff = 1000
@@ -222,7 +225,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
     let nextSyncAt = 0
     let lastAlive = 0
     let refreshAgain = false
-    const native = (window as Window & {LocalTransferHost?: {discoverHost?: (origin: string) => void}}).LocalTransferHost
+    const native = nativeBridge()
     cacheEpoch.current++
     const epoch = cacheEpoch.current
     cursor.current = undefined
@@ -323,9 +326,22 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
 
     function connect() {
       if (!alive || document.visibilityState === 'hidden') return
+      const targetWs = wsOrigin()
+      if (socket && socketOrigin && socketOrigin !== targetWs) {
+        try { socket.close() } catch {}
+        socket = undefined
+      }
       if (!socket || socket.readyState > WebSocket.OPEN) {
-        socket = new WebSocket(wsOrigin() + '/api/events')
-        socket.onopen = () => { wsBackoff = 1000; lastAlive = Date.now() }
+        socketOrigin = targetWs
+        socket = new WebSocket(targetWs + '/api/events')
+        socket.onopen = () => {
+          const bearer = native?.bearerToken?.() ?? ''
+          if (bearer) {
+            try { socket?.send(JSON.stringify({auth: bearer})) } catch {}
+          }
+          wsBackoff = 1000
+          lastAlive = Date.now()
+        }
         socket.onmessage = () => { lastAlive = Date.now(); void refresh(); void loadThreads() }
         socket.onerror = () => {
           socket?.close()
@@ -352,11 +368,35 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
     const onRediscovered = () => {
       const next = apiOrigin()
       if (next) saveHostOrigin(next)
+      setRoute(activeRoute())
+      setRttMs(routeRttMs())
+      nextSyncAt = 0
+      connect()
+    }
+    const onRouteChange = (event: Event) => {
+      const detail = (event as CustomEvent<{origin?: string; route?: RouteKind; rttMs?: number}>).detail
+      if (!detail) return
+      if (detail.route === 'lan' || detail.route === 'remote' || detail.route === 'offline') {
+        setRoute(detail.route)
+      }
+      setRttMs(typeof detail.rttMs === 'number' && detail.rttMs >= 0 ? detail.rttMs : null)
+      if (detail.origin) saveHostOrigin(detail.origin)
+      if (detail.route === 'offline') {
+        setConnected(false)
+        return
+      }
+      const nextWs = wsOrigin()
+      if (socket && socketOrigin && socketOrigin !== nextWs) {
+        try { socket.close() } catch {}
+        socket = undefined
+      }
+      wsBackoff = 1000
       nextSyncAt = 0
       connect()
     }
     window.addEventListener('online', connect)
     window.addEventListener('lt:rediscovered', onRediscovered)
+    window.addEventListener('lt:route-change', onRouteChange)
     window.addEventListener('offline', offline)
     document.addEventListener('visibilitychange', onVisible)
     fallbackTimer = window.setInterval(() => {
@@ -390,6 +430,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
       window.clearInterval(fallbackTimer)
       window.removeEventListener('online', connect)
       window.removeEventListener('lt:rediscovered', onRediscovered)
+      window.removeEventListener('lt:route-change', onRouteChange)
       window.removeEventListener('offline', offline)
       document.removeEventListener('visibilitychange', onVisible)
     }
@@ -487,7 +528,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
   const activeThread = threads.find(t => t.id === activeThreadId) ?? DEFAULT_TEMP_THREAD
 
   return {
-    messages, before, connected, loading, cacheReady, historyError, olderLoading, hasNewer,
+    messages, before, connected, route, rttMs, loading, cacheReady, historyError, olderLoading, hasNewer,
     loadOlder, jump, add, replace, discard, reload, revision, fileRevision, retry,
     threads, activeThreadId, activeThread, setActiveThread, createThread, renameThread, deleteThread,
   }

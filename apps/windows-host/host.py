@@ -18,12 +18,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps/server/src"))
 from local_transfer.infrastructure.certificates import host_certificate, trust_on_windows
+from local_transfer.infrastructure import tailscale
 
 DEFAULT_RUNTIME = Path(os.environ["LOCALAPPDATA"]) / "LocalTransfer"
 WEB_PORT = 8443
 API_PORT = 18765
 DB_PORT = 15432
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
+CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 def hidden_startupinfo():
@@ -74,8 +76,29 @@ Get-NetIPConfiguration |
 
 
 def lan_address(address):
-    return (address.is_private and not (address.is_loopback or address.is_link_local
-                                        or address.is_unspecified or address.is_reserved))
+    return (address.is_private and address not in CGNAT_NET
+            and not (address.is_loopback or address.is_link_local
+                     or address.is_unspecified or address.is_reserved))
+
+
+def write_routes_file(runtime, lan_origin, ts_status=None):
+    remote_origin = None
+    ts_host = None
+    if ts_status and ts_status.get("serve_active"):
+        remote_origin = (ts_status.get("remote_origin") or "").rstrip("/") or None
+        ts_host = (ts_status.get("dns_name") or "").strip().rstrip(".") or None
+    runtime_path = Path(runtime)
+    runtime_path.mkdir(parents=True, exist_ok=True)
+    target = runtime_path / "routes.json"
+    staging = runtime_path / f".routes-{os.getpid()}-{time.monotonic_ns()}.tmp"
+    payload = {
+        "lan_origin": (lan_origin or "").rstrip("/"),
+        "remote_origin": remote_origin,
+        "tailscale_hostname": ts_host,
+        "updated_at": time.time(),
+    }
+    staging.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(staging, target)
 
 
 def default_route_ip():
@@ -143,7 +166,7 @@ def ready(origin, runtime):
             if response.status != 200:
                 return False
             data = json.loads(response.read().decode("utf-8"))
-            return data.get("origin") == origin
+            return data.get("status") == "ready"
     except (OSError, ValueError):
         return False
 
@@ -200,14 +223,21 @@ def run_services(runtime, origin, address, library):
     with (runtime / "host.log").open("a", encoding="utf-8") as log:
         try:
             database, dsn = initialize_database(pgctl, runtime, log)
-            env = dict(os.environ, LT_DATABASE_URL=dsn, LT_ORIGIN=origin, LT_RUNTIME=str(runtime),
+            ts_status = tailscale.ensure_background_serve(API_PORT)
+            write_routes_file(runtime, origin, ts_status)
+            remote_origin = ts_status.get("remote_origin") if ts_status.get("serve_active") else ""
+            env = dict(os.environ, LT_DATABASE_URL=dsn, LT_ORIGIN=origin,
+                       LT_REMOTE_ORIGIN=remote_origin or "",
+                       LT_API_PORT=str(API_PORT),
+                       LT_RUNTIME=str(runtime),
                        LT_LIBRARY=str(library), LT_WINDOWS_CLIPBOARD="1",
                        LT_WINDOWS_TRUST="1" if runtime == DEFAULT_RUNTIME.resolve() else "0",
                        LT_WEB_DIR=str(ROOT / "apps/web/dist"),
                        PYTHONPATH=str(ROOT / "apps/server/src"))
             processes.append(subprocess.Popen([sys.executable, "-m", "uvicorn",
                 "local_transfer.api.main:create_app", "--factory", "--host", "127.0.0.1",
-                "--port", str(API_PORT), "--proxy-headers", "--no-access-log"], env=env,
+                "--port", str(API_PORT), "--proxy-headers",
+                "--forwarded-allow-ips", "127.0.0.1", "--no-access-log"], env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=NO_WINDOW, startupinfo=hidden_startupinfo()))
             processes.append(subprocess.Popen([caddy, "run", "--config", caddy_config, "--adapter", "caddyfile"],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=NO_WINDOW, startupinfo=hidden_startupinfo()))

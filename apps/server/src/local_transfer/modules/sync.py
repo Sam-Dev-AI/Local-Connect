@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from threading import Thread
@@ -10,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .chat import FIELDS, visible
 from .pairing import require_session, session
+from . import routes
 
 router = APIRouter(prefix="/api")
 
@@ -77,11 +79,28 @@ def start_listener(app, stop):
 @router.websocket("/events")
 async def events(websocket: WebSocket):
     app = websocket.app
-    origins = {app.state.public_origin, "https://appassets.androidplatform.net"}
-    if websocket.headers.get("origin") not in origins or not await run_in_threadpool(session, websocket):
+    if websocket.headers.get("origin") not in routes.allowed_origins(app):
         await websocket.close(code=1008)
         return
+    cookie_identity = await run_in_threadpool(session, websocket)
     await websocket.accept()
+    bearer_token: str | None = None
+    if not cookie_identity:
+        try:
+            raw = await asyncio.wait_for(websocket.receive_text(), timeout=2.0)
+            if len(raw) > 512:
+                raise ValueError("auth frame too large")
+            payload = json.loads(raw)
+            candidate = payload.get("auth") if isinstance(payload, dict) else None
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ValueError("missing auth token")
+            bearer_token = candidate.strip()
+            if not await run_in_threadpool(session, websocket, None, bearer_token):
+                raise ValueError("invalid auth token")
+        except (asyncio.TimeoutError, WebSocketDisconnect, ValueError, TypeError):
+            with __import__("contextlib").suppress(Exception):
+                await websocket.close(code=1008)
+            return
     wake = asyncio.Event()
     app.state.sync_waiters.add(wake)
     checked_at = asyncio.get_running_loop().time()
@@ -98,7 +117,7 @@ async def events(websocket: WebSocket):
                 now = asyncio.get_running_loop().time()
                 if now - checked_at >= 30 or revision != app.state.session_revision:
                     revision = app.state.session_revision
-                    if not await run_in_threadpool(session, websocket):
+                    if not await run_in_threadpool(session, websocket, None, bearer_token):
                         await websocket.close(code=1008)
                         return
                     checked_at = now

@@ -1,25 +1,48 @@
 import {useEffect, useState} from 'react'
-import {ArrowUpRight, Check, ChevronDown, Clock3, Copy, Download, Laptop, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, Wifi} from 'lucide-react'
+import {ArrowUpRight, Check, ChevronDown, Clock3, Copy, Download, Globe, Laptop, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, Wifi} from 'lucide-react'
 import QRCode from 'qrcode'
 import {api, sizeLabel, type Session} from '../../shared/api'
 import {useInstallPrompt} from '../../shared/useInstallPrompt'
-import {apiOrigin, isBundledAndroidApp, parsePairingInput, savedHostOrigin} from '../../../../android'
+import {apiOrigin, isBundledAndroidApp, nativeBridge, parsePairingInput, savedHostOrigin, type RouteKind} from '../../../../android'
 import {ConfirmDialog} from '../../shared/ConfirmDialog'
 import {WindowsSettings} from './WindowsSettings'
 import {SpeedTest} from './SpeedTest'
 import {QrScanner} from './QrScanner'
 
-type Pair = {url: string; expires_at: string}
-type Device = {id: string; name: string; paired_at: string; revoked_at: string | null}
+type Pair = {url: string; expires_at: string; has_remote?: boolean; remote_origin?: string | null}
+type Device = {id: string; name: string; paired_at: string; revoked_at: string | null; last_seen_at?: string | null; is_trusted_permanent?: boolean}
 type WindowsTrust = 'trusted' | 'required' | 'unavailable'
-type Host = {origin: string; free_bytes: number; pairing_available: boolean; windows_trust: WindowsTrust}
-type Props = {session: Session | null; connected: boolean; notice: string; retry: () => void; onChat?: () => void}
+type Host = {
+  origin: string
+  remote_origin?: string | null
+  tailscale_hostname?: string | null
+  free_bytes: number
+  pairing_available: boolean
+  windows_trust: WindowsTrust
+}
+type RemoteStatus = {
+  installed: boolean
+  running: boolean
+  dns_name: string | null
+  tailnet_ip: string | null
+  remote_origin: string | null
+  active_remote_origin: string | null
+  serve_active: boolean
+  needs_login: boolean
+  needs_https_certs: boolean
+  admin_url: string | null
+  error: string | null
+}
+type Props = {session: Session | null; connected: boolean; route?: RouteKind; rttMs?: number | null; notice: string; retry: () => void; onChat?: () => void}
 
-export function Connection({session, connected, notice, retry, onChat}: Props) {
+export function Connection({session, connected, route, rttMs, notice, retry, onChat}: Props) {
   const [defaultPhone, setDefaultPhone] = useState<string | null>(null)
   const [devices, setDevices] = useState<Device[]>([])
   const [host, setHost] = useState<Host>()
-  const [qr, setQr] = useState<{src: string; expires: number}>()
+  const [remote, setRemote] = useState<RemoteStatus>()
+  const [remoteBusy, setRemoteBusy] = useState(false)
+  const [remoteCopied, setRemoteCopied] = useState(false)
+  const [qr, setQr] = useState<{src: string; expires: number; hasRemote?: boolean}>()
   const [now, setNow] = useState(Date.now())
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
@@ -60,12 +83,42 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
   }
 
   async function load() {
-    const [details, list] = await Promise.all([api<Host>('/host'), api<Device[]>('/devices')])
+    const [details, list, remoteState] = await Promise.all([
+      api<Host>('/host'),
+      api<Device[]>('/devices'),
+      api<RemoteStatus>('/host/remote').catch(() => undefined),
+    ])
     setDevices(list)
     setHost(details)
+    if (remoteState) setRemote(remoteState)
     if (list.some(device => !device.revoked_at)) {
       const result = await api<{default_phone: string | null}>('/transfers/preferences')
       setDefaultPhone(result.default_phone)
+    }
+  }
+  async function toggleRemote(enable: boolean) {
+    setRemoteBusy(true)
+    setStatus('')
+    try {
+      const next = await api<RemoteStatus>(enable ? '/host/remote/enable' : '/host/remote/disable', 'POST')
+      setRemote(next)
+      setHost(prev => prev && {...prev, remote_origin: next.active_remote_origin, tailscale_hostname: next.serve_active ? next.dns_name : null})
+      if (next.error) setStatus(next.error)
+      else if (host?.pairing_available && connected) void newCode()
+    } catch (error) {
+      setStatus((error as Error).message)
+    } finally {
+      setRemoteBusy(false)
+    }
+  }
+  async function copyRemote() {
+    const target = remote?.active_remote_origin ?? host?.remote_origin
+    if (!target) return
+    try {
+      await navigator.clipboard.writeText(target)
+      setRemoteCopied(true)
+    } catch {
+      setStatus('Select the remote address to copy it.')
     }
   }
   async function newCode() {
@@ -75,7 +128,8 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
     try {
       const code = await api<Pair>('/pairings', 'POST')
       setQr({src: await QRCode.toDataURL(code.url, {margin: 4, scale: 8, errorCorrectionLevel: 'M', color: {dark: '#19281f', light: '#ffffff'}}),
-        expires: Date.parse(code.expires_at)})
+        expires: Date.parse(code.expires_at),
+        hasRemote: Boolean(code.has_remote)})
       setNow(Date.now())
     } catch (error) { setStatus((error as Error).message) }
     finally { setBusy(false) }
@@ -102,6 +156,11 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
     const timeout = window.setTimeout(() => setCopied(false), 2000)
     return () => window.clearTimeout(timeout)
   }, [copied])
+  useEffect(() => {
+    if (!remoteCopied) return
+    const timeout = window.setTimeout(() => setRemoteCopied(false), 2000)
+    return () => window.clearTimeout(timeout)
+  }, [remoteCopied])
 
   const seconds = connected && qr ? Math.max(0, Math.ceil((qr.expires - now) / 1000)) : 0
   const countdown = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
@@ -143,7 +202,7 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
           <section className="panel qr-panel">
             <div className="panel-heading">
               <span className="section-icon"><QrCode size={20}/></span>
-              <div><h2>Pair an Android phone</h2><p>Scan with your camera and open in Chrome.</p></div>
+              <div><h2>Pair an Android phone</h2><p>{qr?.hasRemote || host?.remote_origin ? 'Pairs both Local Wi-Fi & Anywhere (Tailscale) permanently.' : 'Scan with your camera or the Local Connect Android app.'}</p></div>
             </div>
             <div className="qr-stage">
               <div className="qr-frame">
@@ -166,6 +225,72 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
                 </div>
               </div>
               <div className="host-row"><span>Library space available</span><strong>{host ? sizeLabel(host.free_bytes) : '—'}</strong></div>
+            </section>
+            <section className="panel remote-panel">
+              <div className="panel-heading">
+                <span className="section-icon"><Globe size={20}/></span>
+                <div>
+                  <h2>Remote Access (Tailscale)</h2>
+                  <p>Private permanent access over 4G/5G with zero public exposure.</p>
+                </div>
+              </div>
+              {(() => {
+                const statusLabel = !remote ? 'Checking…'
+                  : remote.serve_active ? 'Connected (Background)'
+                  : remote.needs_https_certs ? 'HTTPS setup needed'
+                  : !remote.installed ? 'Not installed'
+                  : !remote.running || remote.needs_login ? 'Sign in required'
+                  : 'Ready to enable'
+                const pillClass = remote?.serve_active ? 'online'
+                  : (remote?.needs_https_certs || remote?.needs_login) ? 'pending'
+                  : 'offline'
+                const activeUrl = remote?.active_remote_origin ?? host?.remote_origin
+                return <>
+                  <div className="host-row">
+                    <span>Status</span>
+                    <span className={'remote-status-pill ' + pillClass}>{statusLabel}</span>
+                  </div>
+                  {activeUrl && (
+                    <div className="host-address">
+                      <span>Permanent remote address</span>
+                      <div className="address-box">
+                        <code>{activeUrl}</code>
+                        <button className="icon-button" title={remoteCopied ? 'Remote address copied' : 'Copy remote address'} onClick={() => void copyRemote()}>
+                          {remoteCopied ? <Check size={16}/> : <Copy size={16}/>}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {remote?.needs_https_certs && (
+                    <p className="remote-hint">
+                      Enable HTTPS Certificates once in{' '}
+                      <a href={remote.admin_url || 'https://login.tailscale.com/admin/dns'} target="_blank" rel="noreferrer">Tailscale Admin DNS</a>, then click Enable.
+                    </p>
+                  )}
+                  {remote && !remote.installed && (
+                    <p className="remote-hint">Install Tailscale on Windows and Android, then sign into the same free account.</p>
+                  )}
+                  {remote && remote.installed && (!remote.running || remote.needs_login) && (
+                    <p className="remote-hint">Open Tailscale on Windows and sign in once to activate permanent anywhere access.</p>
+                  )}
+                  {remote && remote.installed && remote.running && (
+                    <div className="remote-actions">
+                      {remote.serve_active ? (
+                        <button className="button secondary" disabled={remoteBusy || !connected} onClick={() => void toggleRemote(false)}>
+                          {remoteBusy ? <LoaderCircle className="spin" size={15}/> : <Globe size={15}/>} Disable Remote Access
+                        </button>
+                      ) : (
+                        <button className="button primary" disabled={remoteBusy || !connected} onClick={() => void toggleRemote(true)}>
+                          {remoteBusy ? <LoaderCircle className="spin" size={15}/> : <Globe size={15}/>} Enable Remote Access
+                        </button>
+                      )}
+                      <button className="button quiet" disabled={remoteBusy || !connected} onClick={() => void load().catch(e => setStatus(e.message))}>
+                        <RefreshCw size={14}/> Refresh
+                      </button>
+                    </div>
+                  )}
+                </>
+              })()}
             </section>
             <section className="panel devices-panel">
               <div className="panel-heading"><span className="section-icon"><Smartphone size={19}/></span><h2>Paired devices</h2><span className="device-count">{pairedDevices.length}</span></div>
@@ -200,6 +325,11 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
                 <QrCode size={15}/> Scan QR code
               </button>
             )}
+            {androidApp && session && (
+              <button className="button secondary" type="button" onClick={() => nativeBridge()?.raceRoute?.()}>
+                <RefreshCw size={15}/> Re-check route
+              </button>
+            )}
             {canInstall && !windowsGuest && !androidApp && (
               <button className="button primary" onClick={() => void promptInstall()}>
                 <Download size={15}/> Install Local Connect app
@@ -208,6 +338,15 @@ export function Connection({session, connected, notice, retry, onChat}: Props) {
             {connected ? <button className="button primary" onClick={onChat}>Open chat <ArrowUpRight size={15}/></button> :
               <button className="button secondary" onClick={retry}><RefreshCw size={15}/> Try again</button>}
           </div>
+          {androidApp && session && (
+            <div className="host-row guest-route-row">
+              <span>Smart Route</span>
+              <span className={'route-pill ' + (connected ? (route === 'remote' ? 'remote' : 'lan') : 'offline')}>
+                <span className="host-status-dot" aria-hidden="true"/>
+                <span>{connected ? (route === 'remote' ? 'Remote' : 'LAN') : 'Offline'}{connected && rttMs !== null && rttMs !== undefined ? ` · ${rttMs} ms` : ''}</span>
+              </span>
+            </div>
+          )}
           {androidApp && (
             <details className="manual-host-details">
               <summary>Enter server address manually <ChevronDown size={15}/></summary>

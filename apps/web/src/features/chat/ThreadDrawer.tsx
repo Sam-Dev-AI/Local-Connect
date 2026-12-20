@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState, type FormEvent, type PointerEvent} from 'react'
 import {AnimatePresence, motion} from 'framer-motion'
-import {Check, FolderLock, MessageSquare, MoreVertical, Pencil, Plus, Search, Trash2, X} from 'lucide-react'
+import {Check, FolderLock, LoaderCircle, MessageSquare, MoreVertical, Pencil, Plus, Search, Trash2, X} from 'lucide-react'
 import type {Thread} from '../../shared/api'
 import {openActionMenu} from '../transfers/files'
 
@@ -225,9 +225,14 @@ export function ThreadDrawer({
   const [newName, setNewName] = useState('')
   const [filter, setFilter] = useState('')
   const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (!open) setFilter('')
+    if (!open) {
+      setFilter('')
+      setCreateError('')
+    }
   }, [open])
 
   useEffect(() => {
@@ -251,14 +256,22 @@ export function ThreadDrawer({
   async function handleCreate(event: FormEvent) {
     event.preventDefault()
     const trimmed = newName.trim()
-    if (!trimmed || creating || !connected) return
+    if (!trimmed) {
+      setCreateError('Enter a chat name')
+      inputRef.current?.focus()
+      return
+    }
+    if (creating) return
     setCreating(true)
+    setCreateError('')
     try {
       await onCreate(trimmed)
       setNewName('')
       onClose()
     } catch (error) {
-      notify((error as Error).message)
+      const msg = (error as Error).message || 'Could not create chat'
+      setCreateError(msg)
+      notify(msg)
     } finally {
       setCreating(false)
     }
@@ -287,20 +300,23 @@ export function ThreadDrawer({
             </div>
             <form className="thread-new-form" onSubmit={handleCreate}>
               <input
+                ref={inputRef}
                 type="text"
-                placeholder="Chat name"
+                placeholder="New chat name…"
                 value={newName}
                 maxLength={60}
                 autoComplete="off"
                 enterKeyHint="done"
-                disabled={!connected || creating}
-                onChange={event => setNewName(event.target.value)}
+                disabled={creating}
+                onChange={event => { setNewName(event.target.value); if (createError) setCreateError('') }}
                 aria-label="Chat name"
               />
-              <button type="submit" className="button primary" disabled={!connected || creating || !newName.trim()}>
-                <Plus size={15}/> New
+              <button type="submit" className="button primary" disabled={creating}>
+                {creating ? <LoaderCircle className="spin" size={15}/> : <Plus size={15}/>}
+                {creating ? 'Creating' : 'Create'}
               </button>
             </form>
+            {createError && <p className="thread-error" role="alert">{createError}</p>}
             {threads.length > 4 && (
               <label className="search-field thread-filter-field">
                 <Search size={15} aria-hidden="true"/>

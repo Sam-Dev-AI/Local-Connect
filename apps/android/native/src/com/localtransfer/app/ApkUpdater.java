@@ -75,7 +75,7 @@ final class ApkUpdater {
             HttpURLConnection connection = null;
             String errorMessage = null;
             try {
-                if (!MainActivity.isPrivateLanUrl(url)) {
+                if (!NativeHost.isAllowedHostUrl(url)) {
                     throw new IOException("Connect to your paired laptop to install the update.");
                 }
                 connection = MainActivity.openLocalConnection(url, cookie);

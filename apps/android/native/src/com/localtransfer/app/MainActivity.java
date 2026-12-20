@@ -77,11 +77,10 @@ public class MainActivity extends Activity {
     private final java.util.concurrent.ExecutorService network = java.util.concurrent.Executors.newCachedThreadPool();
     private final java.util.concurrent.ExecutorService ioPool = java.util.concurrent.Executors.newFixedThreadPool(4);
     private final java.util.concurrent.atomic.AtomicLong lastPreviewTrim = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastNetworkRace = new java.util.concurrent.atomic.AtomicLong();
+    private volatile String lastTransportKey = "";
     private ConnectivityManager.NetworkCallback networkCallback;
     private static final long MAX_PREVIEW_CACHE_BYTES = 150L * 1024 * 1024;
-    private static final java.util.regex.Pattern PRIVATE_IPV4 = java.util.regex.Pattern.compile(
-        "^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.)\\d{1,3}(\\.\\d{1,3}){0,2}$"
-    );
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -192,7 +191,10 @@ public class MainActivity extends Activity {
                 DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                 String filename = URLUtil.guessFileName(url, contentDisposition, mimetype);
                 req.setMimeType(mimetype);
-                req.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
+                String bearer = NativeHost.bearerToken();
+                if (!bearer.isEmpty()) req.addRequestHeader("Authorization", "Bearer " + bearer);
                 req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOCUMENTS, "LocalTransfer/" + filename);
                 DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
@@ -315,7 +317,7 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    if (isPrivateLanUrl(uri.toString())) {
+                    if (NativeHost.isAllowedHostUrl(uri.toString())) {
                         HttpURLConnection conn = null;
                         try {
                             String fullUrl = uri.toString();
@@ -361,7 +363,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 String url = error.getUrl();
-                if (NativeHost.pin().isEmpty() && isPrivateLanUrl(url)) {
+                if (NativeHost.pin().isEmpty() && !NativeHost.isTailscaleUrl(url) && isPrivateLanUrl(url)) {
                     handler.proceed();
                 } else {
                     handler.cancel();
@@ -372,6 +374,15 @@ public class MainActivity extends Activity {
         ensureDedicatedAppFolder();
         captureIncomingShare(getIntent());
         openInitialUrl(getIntent());
+    }
+
+    private static String fragmentParam(String fragment, String name) {
+        if (fragment == null || fragment.isEmpty()) return null;
+        String prefix = name + "=";
+        for (String part : fragment.split("&")) {
+            if (part.startsWith(prefix)) return Uri.decode(part.substring(prefix.length()));
+        }
+        return null;
     }
 
     private void openInitialUrl(Intent intent) {
@@ -385,11 +396,24 @@ public class MainActivity extends Activity {
                     scheme = data.getScheme();
                 } else {
                     String origin = data.getQueryParameter("origin");
+                    String remote = data.getQueryParameter("remote");
                     String pair = data.getQueryParameter("pair");
+                    String pin = data.getQueryParameter("pin");
+                    String dk = data.getQueryParameter("dk");
+                    String sid = data.getQueryParameter("sid");
                     if (origin != null && !origin.isEmpty()) {
-                        prefs.edit().putString(KEY_HOST, origin).apply();
-                        String target = APP_ORIGIN + "/?origin=" + Uri.encode(origin) + (pair != null ? "&pair=" + Uri.encode(pair) : "");
-                        webView.loadUrl(target);
+                        if (pair != null && !pair.isEmpty()) {
+                            NativeHost.pairExtended(origin, remote, pin, dk, sid, pair);
+                        } else {
+                            NativeHost.remember(origin);
+                        }
+                        StringBuilder target = new StringBuilder(APP_ORIGIN).append("/?origin=").append(Uri.encode(origin));
+                        if (pair != null && !pair.isEmpty()) target.append("&pair=").append(Uri.encode(pair));
+                        if (remote != null && !remote.isEmpty()) target.append("&remote=").append(Uri.encode(remote));
+                        if (pin != null && !pin.isEmpty()) target.append("&pin=").append(Uri.encode(pin));
+                        if (dk != null && !dk.isEmpty()) target.append("&dk=").append(Uri.encode(dk));
+                        if (sid != null && !sid.isEmpty()) target.append("&sid=").append(Uri.encode(sid));
+                        webView.loadUrl(target.toString());
                         return;
                     }
                 }
@@ -398,19 +422,24 @@ public class MainActivity extends Activity {
                 String url = data.toString();
                 String origin = extractOrigin(url);
                 String fragment = data.getFragment();
-                String pair = null;
-                String pin = null;
-                if (fragment != null && fragment.contains("pair=")) {
-                    for (String part : fragment.split("&")) {
-                        if (part.startsWith("pair=")) pair = part.substring(5);
-                        if (part.startsWith("pin=")) pin = part.substring(4);
-                    }
-                }
+                String pair = fragmentParam(fragment, "pair");
+                String pin = fragmentParam(fragment, "pin");
+                String remote = fragmentParam(fragment, "remote");
+                String dk = fragmentParam(fragment, "dk");
+                String sid = fragmentParam(fragment, "sid");
                 if (origin != null) {
-                    if (pin != null && pair != null) NativeHost.pair(origin, pin);
-                    else NativeHost.remember(origin);
-                    String target = APP_ORIGIN + "/?origin=" + Uri.encode(origin) + (pair != null ? "&pair=" + Uri.encode(pair) : "");
-                    webView.loadUrl(target);
+                    if (pair != null && !pair.isEmpty() && (pin != null || dk != null || remote != null)) {
+                        NativeHost.pairExtended(origin, remote, pin, dk, sid, pair);
+                    } else {
+                        NativeHost.remember(origin);
+                    }
+                    StringBuilder target = new StringBuilder(APP_ORIGIN).append("/?origin=").append(Uri.encode(origin));
+                    if (pair != null && !pair.isEmpty()) target.append("&pair=").append(Uri.encode(pair));
+                    if (remote != null && !remote.isEmpty()) target.append("&remote=").append(Uri.encode(remote));
+                    if (pin != null && !pin.isEmpty()) target.append("&pin=").append(Uri.encode(pin));
+                    if (dk != null && !dk.isEmpty()) target.append("&dk=").append(Uri.encode(dk));
+                    if (sid != null && !sid.isEmpty()) target.append("&sid=").append(Uri.encode(sid));
+                    webView.loadUrl(target.toString());
                     return;
                 }
             }
@@ -747,18 +776,85 @@ public class MainActivity extends Activity {
         return NativeHost.connect(rawUrl, cookie);
     }
 
+    private void emitRouteChange(NativeHost.RouteResult result) {
+        try {
+            JSONObject detail = new JSONObject();
+            detail.put("origin", result != null ? result.origin : NativeHost.current(this, ""));
+            detail.put("route", result != null ? result.route : "offline");
+            detail.put("rttMs", result != null ? result.rttMs : -1);
+            String js = "window.dispatchEvent(new CustomEvent('lt:route-change',{detail:" + detail.toString() + "}))";
+            runOnUiThread(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void triggerNetworkRace(boolean force) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        long prev = lastNetworkRace.get();
+        if (!force && now - prev < 350L) return;
+        lastNetworkRace.set(now);
+        network.execute(() -> {
+            NativeHost.RouteResult result = NativeHost.raceRoutes(MainActivity.this, force);
+            emitRouteChange(result);
+            if (result != null && TransferService.hasWork(MainActivity.this)) {
+                TransferService.start(MainActivity.this, result.origin, false);
+            }
+        });
+    }
+
+    private String transportSignature() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return "none";
+            boolean wifi = false;
+            boolean cell = false;
+            boolean vpn = false;
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps == null) continue;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) vpn = true;
+                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) wifi = true;
+                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cell = true;
+                }
+            }
+            return (wifi ? "W" : "-") + (cell ? "C" : "-") + (vpn ? "V" : "-");
+        } catch (Exception ignored) {
+            return "unknown";
+        }
+    }
+
     private void registerNetworkResume() {
         try {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
             if (cm == null) return;
+            lastTransportKey = transportSignature();
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    if (TransferService.hasWork(MainActivity.this)) {
-                        String origin = NativeHost.current(MainActivity.this, "");
-                        if (origin != null && !origin.isEmpty()) {
-                            TransferService.start(MainActivity.this, origin, false);
-                        }
+                    lastTransportKey = transportSignature();
+                    triggerNetworkRace(true);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    lastTransportKey = transportSignature();
+                    triggerNetworkRace(true);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    String next = transportSignature();
+                    String prev = lastTransportKey;
+                    if (!next.equals(prev)) {
+                        lastTransportKey = next;
+                        triggerNetworkRace(true);
+                    } else if ("offline".equals(NativeHost.activeRoute())
+                            || ("remote".equals(NativeHost.activeRoute()) && next.startsWith("W"))) {
+                        triggerNetworkRace(false);
                     }
                 }
             };
@@ -792,6 +888,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!NativeHost.pin().isEmpty()) {
+            triggerNetworkRace(false);
+        }
         if (TransferService.hasWork(this)) {
             String origin = NativeHost.current(this, "");
             if (origin != null && !origin.isEmpty()) TransferService.start(this, origin, false);
@@ -826,16 +925,7 @@ public class MainActivity extends Activity {
     }
 
     static boolean isPrivateLanUrl(String rawUrl) {
-        try {
-            URL u = new URL(rawUrl);
-            String host = u.getHost();
-            if (host == null || host.isEmpty()) return false;
-            if ("localhost".equalsIgnoreCase(host) || PRIVATE_IPV4.matcher(host).matches()) return true;
-            InetAddress addr = InetAddress.getByName(host);
-            return addr.isSiteLocalAddress() || addr.isLoopbackAddress();
-        } catch (Exception e) {
-            return false;
-        }
+        return NativeHost.isAllowedHostUrl(rawUrl);
     }
 
     private class HostBridge {
@@ -850,8 +940,53 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String lanOrigin() {
+            return NativeHost.lanOrigin();
+        }
+
+        @JavascriptInterface
+        public String remoteOrigin() {
+            return NativeHost.remoteOrigin();
+        }
+
+        @JavascriptInterface
+        public String activeRoute() {
+            return NativeHost.activeRoute();
+        }
+
+        @JavascriptInterface
+        public int routeRttMs() {
+            return NativeHost.lastRttMs();
+        }
+
+        @JavascriptInterface
+        public String bearerToken() {
+            return NativeHost.bearerToken();
+        }
+
+        @JavascriptInterface
+        public void setBearerToken(String token) {
+            NativeHost.setBearerToken(token);
+        }
+
+        @JavascriptInterface
+        public void clearAuth() {
+            NativeHost.clearAuth();
+        }
+
+        @JavascriptInterface
         public void setPairing(String origin, String pin) {
             NativeHost.pair(origin, pin);
+        }
+
+        @JavascriptInterface
+        public void setPairingExtended(String lanUrl, String remoteUrl, String pin, String discoveryKey, String serverId, String pairToken) {
+            NativeHost.pairExtended(lanUrl, remoteUrl, pin, discoveryKey, serverId, pairToken);
+        }
+
+        @JavascriptInterface
+        public void raceRoute() {
+            triggerNetworkRace(true);
         }
 
         @JavascriptInterface
@@ -860,15 +995,33 @@ public class MainActivity extends Activity {
                 boolean verified = NativeHost.moveTo(MainActivity.this, origin);
                 String script = "window.dispatchEvent(new CustomEvent('lt:manual-host',{detail:" + verified + "}))";
                 runOnUiThread(() -> webView.evaluateJavascript(script, null));
+                if (verified) {
+                    emitRouteChange(new NativeHost.RouteResult(
+                        NativeHost.current(MainActivity.this, origin),
+                        NativeHost.activeRoute(),
+                        NativeHost.lastRttMs()
+                    ));
+                }
             });
         }
 
         @JavascriptInterface
         public void discoverHost(String origin) {
             network.execute(() -> {
+                NativeHost.RouteResult raced = NativeHost.raceRoutes(MainActivity.this, true);
+                if (raced != null) {
+                    emitRouteChange(raced);
+                    if (!raced.origin.equals(origin)) {
+                        runOnUiThread(() -> webView.evaluateJavascript("window.dispatchEvent(new Event('lt:rediscovered'))", null));
+                    }
+                    return;
+                }
                 String found = NativeHost.discover(MainActivity.this, origin);
                 if (found != null && !found.equals(origin)) {
+                    emitRouteChange(new NativeHost.RouteResult(found, "lan", NativeHost.lastRttMs()));
                     runOnUiThread(() -> webView.evaluateJavascript("window.dispatchEvent(new Event('lt:rediscovered'))", null));
+                } else {
+                    emitRouteChange(null);
                 }
             });
         }
@@ -1045,7 +1198,8 @@ public class MainActivity extends Activity {
                 }
                 String url = origin + "/api/android/update/" + versionCode + "/local-transfer.apk";
                 String cookie = CookieManager.getInstance().getCookie(url);
-                if (cookie == null || cookie.isEmpty()) {
+                String bearer = NativeHost.bearerToken();
+                if ((cookie == null || cookie.isEmpty()) && bearer.isEmpty()) {
                     emitUpdateResult("Pair this device to install the update.");
                     return;
                 }
@@ -1055,7 +1209,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void saveToGallery(String reqId, String fullOrRelativeUrl, String filename, String mime, String sha256) {
-            String saved = prefs.getString(KEY_HOST, "");
+            String saved = NativeHost.current(MainActivity.this, "");
             String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
             String cookie = CookieManager.getInstance().getCookie(fullUrl);
             ioPool.execute(() -> {
@@ -1105,7 +1259,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void saveToDownloads(String reqId, String fullOrRelativeUrl, String filename, String mime) {
-            String saved = prefs.getString(KEY_HOST, "");
+            String saved = NativeHost.current(MainActivity.this, "");
             String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
             String cookie = CookieManager.getInstance().getCookie(fullUrl);
             ioPool.execute(() -> {
@@ -1171,7 +1325,7 @@ public class MainActivity extends Activity {
         }
 
         private void handleRemoteFileAction(String reqId, String fullOrRelativeUrl, String filename, String mime, boolean share) {
-            String saved = prefs.getString(KEY_HOST, "");
+            String saved = NativeHost.current(MainActivity.this, "");
             String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
             String cookie = CookieManager.getInstance().getCookie(fullUrl);
             ioPool.execute(() -> {

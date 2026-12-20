@@ -1,6 +1,6 @@
 import {apiOrigin} from '../../../android'
 
-export type Session = {id: string; name: string; is_owner: boolean; expires_at: string}
+export type Session = {id: string; name: string; is_owner: boolean; expires_at: string; token?: string}
 export type Thread = {
   id: string; name: string; is_default: boolean; sort_order: number
   created_at: string; updated_at: string; message_count: number

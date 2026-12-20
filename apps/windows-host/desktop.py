@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / "apps" / "server" / "src"))
 
 import host as lt_host  # noqa: E402
 from integration import DesktopIntegration
+from local_transfer.infrastructure import tailscale
 
 
 LOADING_HTML = """<!doctype html>
@@ -251,10 +252,14 @@ def main():
 
     def boot_host():
         previous_address = None
+        last_ts_sync = 0.0
+        last_ts_remote = None
         while not quitting:
             try:
                 address = lt_host.local_ip()
-                if address != previous_address:
+                lan_origin = f"https://{address}:{lt_host.WEB_PORT}"
+                ip_changed = address != previous_address
+                if ip_changed:
                     if previous_address is not None:
                         (runtime / 'stop-host').touch()
                         marker = runtime / 'stop-host'
@@ -265,6 +270,14 @@ def main():
                             marker.unlink(missing_ok=True)
                     if boot_address():
                         previous_address = address
+                now = time.monotonic()
+                if previous_address is not None and (ip_changed or now - last_ts_sync >= 20.0):
+                    last_ts_sync = now
+                    ts_status = tailscale.ensure_background_serve(lt_host.API_PORT)
+                    remote = ts_status.get("remote_origin") if ts_status.get("serve_active") else None
+                    if ip_changed or remote != last_ts_remote:
+                        lt_host.write_routes_file(runtime, lan_origin, ts_status)
+                        last_ts_remote = remote
             except OSError:
                 pass
             time.sleep(3)

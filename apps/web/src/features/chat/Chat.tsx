@@ -104,13 +104,12 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
     }
   }, [isPhoto, job.id, job.width, job.height])
   const box = isPhoto ? computePhotoBox(dims, viewportW, viewportH) : undefined
-  const percent = job.size ? Math.min(100, Math.round(job.offset * 100 / job.size)) : 0
   const isError = job.state === 'attention'
   const isSending = job.state === 'sending'
   const statusText = isError
     ? (job.error || 'Could not send — tap retry')
     : isSending
-      ? (percent + '%' + (job.speed ? ' · ' + sizeLabel(job.speed) + '/s' : ''))
+      ? 'Sending…'
       : (connected ? 'Queued' : 'Waiting for PC')
 
   return <div className="message-line own pending-msg">
@@ -133,23 +132,15 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
               ) : (
                 <span className="preview-placeholder" aria-hidden="true"><ImageIcon size={26}/></span>
               )}
-              <div className="pending-photo-overlay">
-                <div className="pending-photo-status">
-                  {isSending ? (
-                    <span className="pending-badge">{percent}%</span>
-                  ) : isError ? (
+              {isError && (
+                <div className="pending-photo-overlay">
+                  <div className="pending-photo-status">
                     <button type="button" className="pending-badge error" onClick={() => onAction(job, 'retry')} aria-label={'Retry ' + job.name}>
                       <RotateCcw size={13}/> Retry
                     </button>
-                  ) : (
-                    <span className="pending-badge"><Clock size={12}/> {connected ? 'Queued' : 'Waiting'}</span>
-                  )}
-                  <button type="button" className="pending-badge cancel" onClick={() => onAction(job, 'cancel')} aria-label={'Cancel ' + job.name}>
-                    <X size={13}/>
-                  </button>
+                  </div>
                 </div>
-                {isSending && <progress className="pending-progress" max={100} value={percent} aria-label={'Sending ' + job.name}/>}
-              </div>
+              )}
             </div>
           ) : (
             <div className="attachment-file-row pending-file-row">
@@ -160,21 +151,13 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
                   <small>{sizeLabel(job.size)} · {statusText}</small>
                 </span>
               </div>
-              <div className="pending-inline-actions">
-                {isError && (
+              {isError && (
+                <div className="pending-inline-actions">
                   <button type="button" className="icon-button" aria-label={'Retry ' + job.name} onClick={() => onAction(job, 'retry')}>
                     <RotateCcw size={15}/>
                   </button>
-                )}
-                <button type="button" className="icon-button" aria-label={'Cancel ' + job.name} onClick={() => onAction(job, 'cancel')}>
-                  <X size={16}/>
-                </button>
-              </div>
-            </div>
-          )}
-          {!isPhoto && isSending && (
-            <div className="transfer">
-              <progress value={percent} max={100} aria-label={'Sending ' + job.name}/>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -197,8 +180,6 @@ const PendingBatchCard = memo(function PendingBatchCard({jobs, createdAt, time, 
 }) {
   const [expanded, setExpanded] = useState(false)
   const totalSize = jobs.reduce((sum, j) => sum + j.size, 0)
-  const uploaded = jobs.reduce((sum, j) => sum + Math.min(j.size, j.offset), 0)
-  const percent = totalSize ? Math.min(100, Math.round(uploaded * 100 / totalSize)) : 0
   const allPhotos = jobs.every(j => jobKind(j) === 'photo')
   const anyError = jobs.some(j => j.state === 'attention')
   const anySending = jobs.some(j => j.state === 'sending')
@@ -209,28 +190,27 @@ const PendingBatchCard = memo(function PendingBatchCard({jobs, createdAt, time, 
         <Layers size={18}/>
         <span>
           <strong>{jobs.length} {allPhotos ? (jobs.length === 1 ? 'photo' : 'photos') : (jobs.length === 1 ? 'file' : 'files')}</strong>
-          <small>{sizeLabel(totalSize)} · {anyError ? 'Needs retry' : anySending ? percent + '%' : connected ? 'Queued' : 'Waiting for PC'}</small>
+          <small>{sizeLabel(totalSize)} · {anyError ? 'Needs retry' : anySending ? 'Sending…' : connected ? 'Queued' : 'Waiting for PC'}</small>
         </span>
         <ChevronDown size={16}/>
       </button>
-      {anySending && <div className="batch-progress"><progress max={100} value={percent}/></div>}
       {expanded && <ul>
-        {jobs.map(job => {
-          const pct = job.size ? Math.min(100, Math.round(job.offset * 100 / job.size)) : 0
-          return <li key={job.id} className="pending-batch-row">
+        {jobs.map(job => (
+          <li key={job.id} className="pending-batch-row">
             <span title={job.name}>{job.name}</span>
-            <small>{job.state === 'attention' ? 'Failed' : job.state === 'sending' ? pct + '%' : 'Waiting'}</small>
+            <small>{job.state === 'attention' ? 'Failed' : job.state === 'sending' ? 'Sending…' : 'Waiting'}</small>
             {job.state === 'attention' && <button type="button" className="icon-button" aria-label={'Retry ' + job.name} onClick={() => onAction(job, 'retry')}><RotateCcw size={13}/></button>}
-            <button type="button" className="icon-button" aria-label={'Cancel ' + job.name} onClick={() => onAction(job, 'cancel')}><X size={14}/></button>
           </li>
-        })}
+        ))}
       </ul>}
       <div className="batch-footer">
-        <button type="button" className="button secondary" onClick={() => {
-          for (const job of jobs) onAction(job, anyError && job.state === 'attention' ? 'retry' : 'cancel')
-        }}>
-          {anyError ? <><RotateCcw size={13}/> Retry failed</> : <><X size={13}/> Cancel</>}
-        </button>
+        {anyError ? (
+          <button type="button" className="button secondary" onClick={() => {
+            for (const job of jobs) if (job.state === 'attention') onAction(job, 'retry')
+          }}>
+            <RotateCcw size={13}/> Retry failed
+          </button>
+        ) : <span/>}
         <span className="message-meta">
           <time dateTime={createdAt}>{time}</time>
           <span className="status-tick-wrap">
