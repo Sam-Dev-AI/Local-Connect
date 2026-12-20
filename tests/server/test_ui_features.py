@@ -142,8 +142,13 @@ def test_ui_photo_links_outbox_status_and_lazy_chunks(ui_server):
         preview_btn = phone.get_by_role("button", name="Preview portrait-test.png")
         expect(preview_btn).to_be_visible(timeout=15_000)
         expect(preview_btn).to_have_class(re.compile(r"\bpreview\b.*\bhas-dims\b"))
-        # Photo bubble should have no filename footer row
+        box = preview_btn.bounding_box()
+        assert box is not None and box["height"] > box["width"], f"Expected portrait preview box, got {box}"
+        expect(preview_btn.locator(".preview-placeholder")).to_have_count(0)
+        expect(preview_btn.locator("img")).to_be_visible(timeout=10_000)
+        # Photo bubble should have no filename footer row and no .fresh send-pop blink after upload handoff
         expect(phone.locator(".message-item.has-preview .attachment-file-row")).to_have_count(0)
+        expect(phone.locator(".message-line.fresh")).to_have_count(0)
         preview_btn.tap()
         expect(phone.get_by_role("dialog", name="portrait-test.png")).to_be_visible(timeout=10_000)
         phone.get_by_role("button", name="Close viewer").tap()

@@ -54,6 +54,7 @@ public class TransferService extends Service {
     private static final ExecutorService STAGING = Executors.newSingleThreadExecutor();
     static volatile Runnable onQueueChange;
     static volatile Runnable onJobFinished;
+    static volatile java.util.function.Consumer<String> onJobMessage;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Set<HttpURLConnection> activeConnections = ConcurrentHashMap.newKeySet();
@@ -71,6 +72,35 @@ public class TransferService extends Service {
     private static void emitJobFinished() {
         Runnable cb = onJobFinished;
         if (cb != null) cb.run();
+    }
+
+    private static void emitJobMessage(JSONObject message) {
+        if (message == null) return;
+        java.util.function.Consumer<String> cb = onJobMessage;
+        if (cb != null) cb.accept(message.toString());
+    }
+
+    private static void promoteThumbToPreviewCache(Context context, String id) {
+        try {
+            File thumb = thumbFile(context, id);
+            if (thumb == null || !thumb.isFile() || thumb.length() == 0) return;
+            File previewDir = new File(context.getCacheDir(), "previews_v2");
+            if (!previewDir.exists()) previewDir.mkdirs();
+            File target = new File(previewDir, SharedFileProvider.sanitizeName(id) + ".webp");
+            if (target.isFile() && target.length() > 0) return;
+            File tmp = new File(previewDir, target.getName() + "." + Thread.currentThread().getId() + ".tmp");
+            try (InputStream in = new java.io.FileInputStream(thumb);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[32768];
+                int r;
+                while ((r = in.read(buf)) != -1) out.write(buf, 0, r);
+                out.flush();
+            } catch (Exception ignored) {
+                tmp.delete();
+                return;
+            }
+            if (!tmp.renameTo(target)) tmp.delete();
+        } catch (Exception ignored) {}
     }
 
     static String guessMime(String name, String provided) {
@@ -121,7 +151,7 @@ public class TransferService extends Service {
 
             int sample = 1;
             int longest = Math.max(width, height);
-            while (longest / sample > 640) sample *= 2;
+            while (longest / sample > 1280) sample *= 2;
 
             BitmapFactory.Options decode = new BitmapFactory.Options();
             decode.inSampleSize = sample;
@@ -134,14 +164,36 @@ public class TransferService extends Service {
                     if (rotated != bitmap) bitmap.recycle();
                     bitmap = rotated;
                 }
+                int maxEdge = Math.max(bitmap.getWidth(), bitmap.getHeight());
+                if (maxEdge > 1280) {
+                    float scale = 1280f / maxEdge;
+                    Bitmap scaled = Bitmap.createScaledBitmap(
+                        bitmap,
+                        Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                        Math.max(1, Math.round(bitmap.getHeight() * scale)),
+                        true
+                    );
+                    if (scaled != bitmap) bitmap.recycle();
+                    bitmap = scaled;
+                }
                 int finalW = (rotation == 90 || rotation == 270) ? height : width;
                 int finalH = (rotation == 90 || rotation == 270) ? width : height;
                 File thumb = thumbFile(context, id);
                 if (thumb != null) {
+                    boolean wrote = false;
                     try (FileOutputStream out = new FileOutputStream(thumb)) {
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, out);
+                        @SuppressWarnings("deprecation")
+                        Bitmap.CompressFormat webpFormat = Build.VERSION.SDK_INT >= 30
+                            ? Bitmap.CompressFormat.WEBP_LOSSY
+                            : Bitmap.CompressFormat.WEBP;
+                        wrote = bitmap.compress(webpFormat, 84, out);
+                    } catch (Exception ignored) {}
+                    if (!wrote) {
+                        try (FileOutputStream out = new FileOutputStream(thumb)) {
+                            wrote = bitmap.compress(Bitmap.CompressFormat.JPEG, 84, out);
+                        }
                     }
-                    job.put("has_thumb", true);
+                    if (wrote) job.put("has_thumb", true);
                 }
                 job.put("width", finalW).put("height", finalH);
                 bitmap.recycle();
@@ -512,9 +564,11 @@ public class TransferService extends Service {
             if (!batch.isEmpty()) directPath.append("&batch_id=").append(Uri.encode(batch));
             String threadId = job.optString("thread_id", "");
             if (validId(threadId)) directPath.append("&thread_id=").append(Uri.encode(threadId));
-            request("POST", directPath.toString(), null, source, 0, size);
+            JSONObject reply = request("POST", directPath.toString(), null, source, 0, size);
             double speed = size * 1e9 / Math.max(50_000_000, System.nanoTime() - started);
             updateProgress(id, size, speed, "sending", true);
+            promoteThumbToPreviewCache(this, id);
+            emitJobMessage(reply.optJSONObject("message"));
             discard(id);
             emitJobFinished();
             return;
@@ -578,9 +632,12 @@ public class TransferService extends Service {
             }
         }
         if (stopped || cancelled(id)) return;
+        JSONObject completed = result;
         if ("open".equals(result.getString("state"))) {
-            request("POST", base + "/finish", new JSONObject().put("sha256", job.opt("digest")), null, 0, 0);
+            completed = request("POST", base + "/finish", new JSONObject().put("sha256", job.opt("digest")), null, 0, 0);
         }
+        promoteThumbToPreviewCache(this, id);
+        emitJobMessage(completed.optJSONObject("message"));
         discard(id);
         emitJobFinished();
     }

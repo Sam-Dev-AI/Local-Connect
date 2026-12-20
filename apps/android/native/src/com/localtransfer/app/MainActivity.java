@@ -119,6 +119,14 @@ public class MainActivity extends Activity {
         TransferService.onJobFinished = () -> runOnUiThread(() -> {
             if (webView != null) webView.evaluateJavascript("window.dispatchEvent(new Event('lt:transfer-finished'))", null);
         });
+        TransferService.onJobMessage = msgJson -> runOnUiThread(() -> {
+            if (webView != null && msgJson != null && !msgJson.isEmpty()) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('lt:transfer-message',{detail:" + JSONObject.quote(msgJson) + "}))",
+                    null
+                );
+            }
+        });
         registerNetworkResume();
 
         WebSettings settings = webView.getSettings();
@@ -201,15 +209,57 @@ public class MainActivity extends Activity {
                     String path = uri.getPath();
                     if (path != null && path.startsWith("/__preview/")) {
                         String fileId = SharedFileProvider.sanitizeName(path.substring("/__preview/".length()));
-                        File cached = new File(new File(getCacheDir(), "previews_v2"), fileId + ".webp");
+                        File previewDir = new File(getCacheDir(), "previews_v2");
+                        if (!previewDir.exists()) previewDir.mkdirs();
+                        File cached = new File(previewDir, fileId + ".webp");
                         if (cached.isFile() && cached.length() > 0) {
                             try {
                                 cached.setLastModified(System.currentTimeMillis());
                                 Map<String, String> headers = new HashMap<>();
                                 headers.put("Access-Control-Allow-Origin", APP_ORIGIN);
                                 headers.put("Cache-Control", "public, max-age=31536000, immutable");
-                                return new WebResourceResponse("image/webp", "UTF-8", 200, "OK", headers, new java.io.FileInputStream(cached));
+                                return new WebResourceResponse(sniffImageMime(cached), "UTF-8", 200, "OK", headers, new java.io.FileInputStream(cached));
                             } catch (Exception ignored) {}
+                        }
+                        String origin = NativeHost.current(MainActivity.this, "");
+                        if (origin != null && !origin.isEmpty() && TransferService.validId(fileId)) {
+                            String fullUrl = origin + "/api/files/" + Uri.encode(fileId) + "/preview";
+                            HttpURLConnection conn = null;
+                            try {
+                                String cookie = CookieManager.getInstance().getCookie(fullUrl);
+                                conn = openLocalConnection(fullUrl, cookie);
+                                conn.setConnectTimeout(3500);
+                                conn.setReadTimeout(12000);
+                                int code = conn.getResponseCode();
+                                if (code == 200) {
+                                    String ct = conn.getContentType();
+                                    String mime = ct != null ? ct.split(";")[0].trim() : "image/webp";
+                                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                    try (InputStream in = conn.getInputStream()) {
+                                        byte[] buf = new byte[32768];
+                                        int r;
+                                        while ((r = in.read(buf)) != -1) bos.write(buf, 0, r);
+                                    }
+                                    byte[] data = bos.toByteArray();
+                                    if (data.length > 0) {
+                                        File tmp = new File(previewDir, cached.getName() + "." + Thread.currentThread().getId() + ".tmp");
+                                        try (OutputStream out = new java.io.FileOutputStream(tmp)) {
+                                            out.write(data);
+                                        } catch (Exception ignored) {
+                                            tmp.delete();
+                                        }
+                                        if (tmp.isFile() && !tmp.renameTo(cached)) tmp.delete();
+                                        trimPreviewCacheIfNeeded();
+                                        Map<String, String> headers = new HashMap<>();
+                                        headers.put("Access-Control-Allow-Origin", APP_ORIGIN);
+                                        headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                                        return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, new ByteArrayInputStream(data));
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                            }
                         }
                         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, new ByteArrayInputStream(new byte[0]));
                     }
@@ -221,7 +271,7 @@ public class MainActivity extends Activity {
                                 Map<String, String> headers = new HashMap<>();
                                 headers.put("Access-Control-Allow-Origin", APP_ORIGIN);
                                 headers.put("Cache-Control", "private, max-age=3600");
-                                return new WebResourceResponse("image/jpeg", "UTF-8", 200, "OK", headers, new java.io.FileInputStream(thumb));
+                                return new WebResourceResponse(sniffImageMime(thumb), "UTF-8", 200, "OK", headers, new java.io.FileInputStream(thumb));
                             } catch (Exception ignored) {}
                         }
                         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, new ByteArrayInputStream(new byte[0]));
@@ -266,10 +316,11 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (isPrivateLanUrl(uri.toString())) {
+                        HttpURLConnection conn = null;
                         try {
                             String fullUrl = uri.toString();
                             String cookie = CookieManager.getInstance().getCookie(fullUrl);
-                            HttpURLConnection conn = openLocalConnection(fullUrl, cookie);
+                            conn = openLocalConnection(fullUrl, cookie);
                             int code = conn.getResponseCode();
                             String ct = conn.getContentType();
                             String mime = ct != null ? ct.split(";")[0].trim() : "application/octet-stream";
@@ -288,6 +339,8 @@ public class MainActivity extends Activity {
                                 }
                                 if (tmp.isFile() && !tmp.renameTo(previewCacheFile)) tmp.delete();
                                 trimPreviewCacheIfNeeded();
+                                conn.disconnect();
+                                conn = null;
                                 body = new ByteArrayInputStream(data);
                             }
                             Map<String, String> respHeaders = new HashMap<>();
@@ -298,6 +351,7 @@ public class MainActivity extends Activity {
                             }
                             return new WebResourceResponse(mime, "UTF-8", code, "OK", respHeaders, body);
                         } catch (Exception ignored) {
+                            if (conn != null) conn.disconnect();
                         }
                     }
                 }
@@ -555,6 +609,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String sniffImageMime(File file) {
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] header = new byte[12];
+            int n = in.read(header);
+            if (n >= 12 && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                    && header[8] == 'W' && header[9] == 'E' && header[10] == 'B' && header[11] == 'P') {
+                return "image/webp";
+            }
+            if (n >= 3 && (header[0] & 0xFF) == 0xFF && (header[1] & 0xFF) == 0xD8 && (header[2] & 0xFF) == 0xFF) {
+                return "image/jpeg";
+            }
+            if (n >= 8 && (header[0] & 0xFF) == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G') {
+                return "image/png";
+            }
+        } catch (Exception ignored) {}
+        return "image/webp";
+    }
+
     private static String guessMimeType(String path) {
         String lower = path.toLowerCase();
         if (lower.endsWith(".html")) return "text/html";
@@ -730,6 +802,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         TransferService.onQueueChange = null;
         TransferService.onJobFinished = null;
+        TransferService.onJobMessage = null;
         if (networkCallback != null) {
             try {
                 ConnectivityManager cm = getSystemService(ConnectivityManager.class);

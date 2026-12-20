@@ -77,6 +77,27 @@ def file_info(path, name, thumbnail):
     return mime, kind, False, None, None
 
 
+def build_preview_sync(root, file_id, filename, source_path):
+    """Build WebP preview atomically and return (mime, kind, has_preview, width, height)."""
+    mime, kind = file_kind(filename)
+    if kind != "photo":
+        return mime, kind, False, None, None
+    thumb_path = preview(root, file_id)
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = thumb_path.with_suffix(".webp.tmp")
+    try:
+        mime, kind, has_preview, width, height = file_info(source_path, filename, temp)
+        if has_preview and temp.is_file():
+            os.replace(temp, thumb_path)
+            return mime, kind, True, width, height
+        return mime, kind, False, width, height
+    except Exception:
+        logging.getLogger(__name__).warning("Synchronous preview generation failed for %s", file_id, exc_info=True)
+        return mime, kind, False, None, None
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def make_pending_preview(pool, root):
     with pool.connection() as db:
         item = db.execute("""SELECT id, message_id, filename FROM attachments
@@ -230,10 +251,30 @@ def _upgrade_preview_if_needed(pool, root, item, thumb_path):
 @router.get("/files/{file_id}/preview")
 def thumbnail(file_id: UUID, request: Request):
     item = lookup(request, file_id)
-    path = preview(request.app.state.library, file_id)
+    root = request.app.state.library
+    path = preview(root, file_id)
+    source = original(root, file_id)
+    if (not item["has_preview"] or not path.is_file()) and item["kind"] == "photo" and source.is_file():
+        _, _, ready, width, height = build_preview_sync(root, file_id, item["filename"], source)
+        if ready and path.is_file():
+            with request.app.state.pool.connection() as db:
+                db.execute(
+                    "UPDATE attachments SET preview_pending = false, has_preview = true, width = %s, height = %s WHERE id = %s",
+                    (width, height, file_id),
+                )
+            item = dict(item, has_preview=True, width=width, height=height)
+        elif item["mime"] in INLINE_PHOTOS:
+            return FileResponse(
+                source,
+                media_type=item["mime"],
+                headers={
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "ETag": f'"{item["sha256"]}"',
+                },
+            )
     if not item["has_preview"] or not path.is_file():
         raise HTTPException(404)
-    _upgrade_preview_if_needed(request.app.state.pool, request.app.state.library, item, path)
+    _upgrade_preview_if_needed(request.app.state.pool, root, item, path)
     return FileResponse(
         path,
         media_type="image/webp",

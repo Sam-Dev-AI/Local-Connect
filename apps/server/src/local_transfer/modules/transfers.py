@@ -180,12 +180,12 @@ def _save_direct(request, sender, transfer_id, filename, recipient_id, batch_id,
             (transfer_id, sender["id"], recipient, batch_id, target_thread),
         ).fetchone():
             raise HTTPException(409, "This message ID is already in use")
-        mime, kind = media.file_kind(safe)
+        mime, kind, has_preview, width, height = media.build_preview_sync(root, transfer_id, safe, target)
         db.execute(
             """INSERT INTO attachments
-               (id, message_id, filename, size, mime, kind, sha256, has_preview, preview_pending)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,false,%s)""",
-            (transfer_id, transfer_id, safe, size, mime, kind, checksum, kind == "photo"),
+               (id, message_id, filename, size, mime, kind, sha256, has_preview, preview_pending, width, height)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (transfer_id, transfer_id, safe, size, mime, kind, checksum, has_preview, kind == "photo" and not has_preview, width, height),
         )
         touch_thread(db, target_thread)
         record_change(db, transfer_id)
@@ -353,11 +353,11 @@ def finish(transfer_id: UUID, body: Digest, request: Request):
             if source != target:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source, target)
-            mime, kind = media.file_kind(row["filename"])
+            mime, kind, has_preview, width, height = media.build_preview_sync(root, transfer_id, row["filename"], target)
             db.execute("""INSERT INTO attachments
-                (id, message_id, filename, size, mime, kind, sha256, has_preview, preview_pending)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,false,%s)""",
-                (transfer_id, transfer_id, row["filename"], row["size"], mime, kind, checksum, kind == "photo"))
+                (id, message_id, filename, size, mime, kind, sha256, has_preview, preview_pending, width, height)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (transfer_id, transfer_id, row["filename"], row["size"], mime, kind, checksum, has_preview, kind == "photo" and not has_preview, width, height))
             db.execute("UPDATE transfers SET uploaded = %s, state = 'complete', updated_at = now() WHERE id = %s",
                        (row["size"], transfer_id))
             db.execute("DELETE FROM transfer_chunks WHERE transfer_id = %s", (transfer_id,))

@@ -2,6 +2,7 @@ import {useCallback, useEffect, useState} from 'react'
 import {openDB} from 'idb'
 import {apiOrigin} from '../../../../android'
 import {api, ApiError, TEMP_THREAD_ID, type Message, type Session} from '../../shared/api'
+import {markPreviewDecoded, saveDims, storePreviewUrl} from './previewCache'
 
 export type Job = {
   id: string; account: string; name: string; size: number; offset: number; created: number
@@ -81,6 +82,15 @@ function revokeJobPreviewUrl(id: string) {
   }
 }
 
+function promoteJobPreviewUrl(id: string) {
+  const url = jobPreviewUrls.get(id)
+  if (url) {
+    jobPreviewUrls.delete(id)
+    storePreviewUrl(id, url, true)
+    markPreviewDecoded(id)
+  }
+}
+
 export function jobKind(job: Job): string {
   return job.kind || inferKind(job.name, job.file?.type || job.mime)
 }
@@ -124,8 +134,9 @@ async function put(job: Job) {
   refresh()
 }
 
-async function remove(job: Job) {
-  revokeJobPreviewUrl(job.id)
+async function remove(job: Job, preservePreview = false) {
+  if (preservePreview) promoteJobPreviewUrl(job.id)
+  else revokeJobPreviewUrl(job.id)
   if (job.desktop) await platform.pywebview?.api.remove_queued_file(job.id)
   await (await db).delete('files', job.id)
   refresh()
@@ -270,6 +281,19 @@ export function useTransferQueue(
         } catch {}
       }
     }
+    function handleTransferMessage(event: Event) {
+      const detail = (event as CustomEvent<string>).detail
+      if (!detail) return
+      try {
+        const message = JSON.parse(detail) as Message
+        if (message?.id) {
+          if (message.attachment?.width && message.attachment?.height) {
+            saveDims(message.attachment.id, message.attachment.width, message.attachment.height)
+          }
+          onComplete(message)
+        }
+      } catch {}
+    }
     function handleFinished() {
       updateNative()
       onFinished?.()
@@ -278,15 +302,17 @@ export function useTransferQueue(
     updateNative()
     window.addEventListener(updateEvent, update)
     window.addEventListener(updateEvent, updateNative)
+    window.addEventListener('lt:transfer-message', handleTransferMessage)
     window.addEventListener('lt:transfer-finished', handleFinished)
     return () => {
       alive = false
       window.removeEventListener(updateEvent, update)
       window.removeEventListener(updateEvent, updateNative)
+      window.removeEventListener('lt:transfer-message', handleTransferMessage)
       window.removeEventListener('lt:transfer-finished', handleFinished)
       if (activePoll !== undefined) window.clearInterval(activePoll)
     }
-  }, [account, onFinished])
+  }, [account, onComplete, onFinished])
 
   useEffect(() => {
     if (!connected) return
@@ -332,8 +358,12 @@ export function useTransferQueue(
               await put({...job, state: 'sending'})
               const message = await transmit(job, controller.signal)
               if (controller.signal.aborted) continue
+              promoteJobPreviewUrl(job.id)
+              if (message?.attachment?.width && message.attachment.height) {
+                saveDims(message.attachment.id, message.attachment.width, message.attachment.height)
+              }
               if (message) onComplete(message)
-              await remove(job)
+              await remove(job, true)
               retry = 1000
             } catch (error) {
               if (controller.signal.aborted) continue

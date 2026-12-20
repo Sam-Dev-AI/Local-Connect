@@ -12,7 +12,7 @@ import {ChatSearch, MatchText} from './ChatSearch'
 import {ConfirmDialog} from '../../shared/ConfirmDialog'
 import {BatchCard} from '../transfers/BatchCard'
 import {getJobPreviewUrl, jobKind, useTransferQueue, type Job} from '../transfers/queue'
-import {androidCachedPreviewUrl, computePhotoBox, isPreviewDecoded, loadLocalPreview, markPreviewDecoded, peekPreviewUrl, refreshMediaIndex, useMediaStatus} from '../transfers/previewCache'
+import {androidCachedPreviewUrl, computePhotoBox, isPreviewDecoded, loadLocalPreview, markPreviewDecoded, peekPreviewUrl, readDims, refreshMediaIndex, saveDims, useMediaStatus} from '../transfers/previewCache'
 import type {useTimeline} from './useTimeline'
 
 const FileViewer = lazy(() => import('../transfers/FileViewer').then(m => ({default: m.FileViewer})))
@@ -29,29 +29,6 @@ type Props = {timeline: ReturnType<typeof useTimeline>; session: Session; mobile
 
 const duration = (seconds: number) => seconds < 60 ? Math.ceil(seconds) + 's' : Math.ceil(seconds / 60) + 'm'
 const ANDROID_BUNDLED = isBundledAndroidApp()
-
-const DIMS_KEY = 'lt:preview-dims'
-const dimsCache: Record<string, {w: number; h: number}> = (() => {
-  try { return JSON.parse(localStorage.getItem(DIMS_KEY) || '{}') } catch { return {} }
-})()
-let dimsSaveTimer: number | undefined
-function readDims(id: string) { return dimsCache[id] }
-function saveDims(id: string, w: number, h: number) {
-  const prev = dimsCache[id]
-  if (prev && prev.w === w && prev.h === h) return
-  dimsCache[id] = {w, h}
-  if (dimsSaveTimer !== undefined) return
-  dimsSaveTimer = window.setTimeout(() => {
-    dimsSaveTimer = undefined
-    try {
-      const keys = Object.keys(dimsCache)
-      if (keys.length > 400) {
-        for (const old of keys.slice(0, keys.length - 400)) delete dimsCache[old]
-      }
-      localStorage.setItem(DIMS_KEY, JSON.stringify(dimsCache))
-    } catch {}
-  }, 600)
-}
 
 const OUTBOX_KEY = 'lt:outbox'
 type OutboxItem = {id: string; body: string; created_at?: string; failed?: boolean; thread_id?: string}
@@ -117,7 +94,15 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
   const Icon = kindIcon(kind)
   const [thumbFailed, setThumbFailed] = useState(false)
   const thumbUrl = useMemo(() => (isPhoto ? getJobPreviewUrl(job) : ''), [isPhoto, job.id, job.has_thumb, job.file])
-  const dims = job.width && job.height ? {w: job.width, h: job.height} : undefined
+  const [dims, setDims] = useState<{w: number; h: number} | undefined>(() =>
+    isPhoto ? (job.width && job.height ? {w: job.width, h: job.height} : readDims(job.id)) : undefined
+  )
+  useEffect(() => {
+    if (isPhoto && job.width && job.height) {
+      saveDims(job.id, job.width, job.height)
+      setDims(prev => (prev && prev.w === job.width && prev.h === job.height ? prev : {w: job.width!, h: job.height!}))
+    }
+  }, [isPhoto, job.id, job.width, job.height])
   const box = isPhoto ? computePhotoBox(dims, viewportW, viewportH) : undefined
   const percent = job.size ? Math.min(100, Math.round(job.offset * 100 / job.size)) : 0
   const isError = job.state === 'attention'
@@ -136,7 +121,15 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
           {isPhoto && box ? (
             <div className="preview has-dims pending-photo-frame" style={{width: box.width, height: box.height}}>
               {thumbUrl && !thumbFailed ? (
-                <img src={thumbUrl} alt="" decoding="async" draggable={false} onError={() => setThumbFailed(true)}/>
+                <img src={thumbUrl} alt="" decoding="sync" draggable={false}
+                  onLoad={e => {
+                    const {naturalWidth: w, naturalHeight: h} = e.currentTarget
+                    if (w && h && !job.width && !job.height) {
+                      saveDims(job.id, w, h)
+                      setDims(prev => (prev && prev.w === w && prev.h === h ? prev : {w, h}))
+                    }
+                  }}
+                  onError={() => setThumbFailed(true)}/>
               ) : (
                 <span className="preview-placeholder" aria-hidden="true"><ImageIcon size={26}/></span>
               )}
@@ -290,9 +283,11 @@ const MessageCard = memo(function MessageCard({
   const [busy, setBusy] = useState(false)
   const [localPreview, setLocalPreview] = useState(() => (file && isPhoto ? peekPreviewUrl(file.id) : ''))
   const [imgState, setImgState] = useState<'loading' | 'loaded' | 'error'>(() =>
-    file && isPhoto && isPreviewDecoded(file.id) ? 'loaded' : 'loading'
+    file && isPhoto && (isPreviewDecoded(file.id) || !!peekPreviewUrl(file.id)) ? 'loaded' : 'loading'
   )
-  const [androidDiskMiss, setAndroidDiskMiss] = useState(false)
+  const [retryAttempt, setRetryAttempt] = useState(0)
+  const retryTimer = useRef<number | undefined>(undefined)
+  const lastGoodSrc = useRef('')
   const [dims, setDims] = useState<{w: number; h: number} | undefined>(() =>
     file ? (file.width && file.height ? {w: file.width, h: file.height} : readDims(file.id)) : undefined
   )
@@ -300,6 +295,8 @@ const MessageCard = memo(function MessageCard({
   const trigger = useRef<HTMLButtonElement>(null)
   const hold = useRef<{timer: number; x: number; y: number; pointer: number} | null>(null)
   const longPressed = useRef(false)
+
+  useEffect(() => () => { if (retryTimer.current !== undefined) window.clearTimeout(retryTimer.current) }, [])
 
   // Keep dims synced if server finished generating width/height after initial mount.
   useEffect(() => {
@@ -326,29 +323,42 @@ const MessageCard = memo(function MessageCard({
     return () => { active = false }
   }, [file?.id, isPhoto, cached, connected, loading, file?.has_preview])
 
-  // Reset image error when connection returns so transient fast-scroll failures recover cleanly.
+  // Reset image error & retry counter whenever preview becomes available or connection returns.
   useEffect(() => {
-    if (connected) {
+    if (retryTimer.current !== undefined) {
+      window.clearTimeout(retryTimer.current)
+      retryTimer.current = undefined
+    }
+    if (connected || file?.has_preview || localPreview) {
+      setRetryAttempt(0)
       setImgState(prev => prev === 'error' ? 'loading' : prev)
     }
-  }, [connected])
+  }, [connected, file?.id, file?.has_preview, localPreview])
 
-  // Resolve best preview source with ZERO URL swap on reconnect (prevents blinking!):
-  // 1) In-memory LRU object URL (instant, zero flicker)
-  // 2) On Android bundled APK: ALWAYS try disk-cached /__preview/{id} FIRST even when connected,
-  //    so flipping connected false->true on launch never swaps img.src!
-  // 3) Live LAN preview URL when connected (which also populates previews_v2 atomically).
-  const previewSrc = useMemo(() => {
+  // Resolve a single stable preview URL with zero src swaps or 404 probes:
+  // 1) In-memory LRU / promoted local object URL (instant, zero flicker)
+  // 2) On Android bundled APK: /__preview/{id} serves disk cache (<1ms) OR transparently fetches & caches from LAN
+  // 3) On web/PC: live LAN preview URL (immutable WebP)
+  const basePreviewSrc = useMemo(() => {
     if (!file || !isPhoto) return ''
     if (localPreview) return localPreview
-    if (file.has_preview && ANDROID_BUNDLED && !androidDiskMiss) return androidCachedPreviewUrl(file.id)
+    if (ANDROID_BUNDLED && (file.has_preview || connected)) return androidCachedPreviewUrl(file.id)
     if (file.has_preview && connected) return fileUrl(file.id, 'preview')
     return ''
-  }, [file?.id, file?.has_preview, isPhoto, localPreview, connected, androidDiskMiss])
+  }, [file?.id, file?.has_preview, isPhoto, localPreview, connected])
+
+  const previewSrc = useMemo(() => {
+    if (!basePreviewSrc) return lastGoodSrc.current
+    if (retryAttempt > 0 && !basePreviewSrc.startsWith('blob:')) {
+      return basePreviewSrc + (basePreviewSrc.includes('?') ? '&' : '?') + 'r=' + retryAttempt
+    }
+    return basePreviewSrc
+  }, [basePreviewSrc, retryAttempt])
 
   const imgRefCallback = useCallback((node: HTMLImageElement | null) => {
     if (node && file && node.complete && node.naturalWidth > 0) {
       markPreviewDecoded(file.id)
+      lastGoodSrc.current = node.currentSrc || node.src
       setImgState(prev => prev === 'loaded' ? prev : 'loaded')
     }
   }, [file?.id])
@@ -500,11 +510,13 @@ const MessageCard = memo(function MessageCard({
                 onClick={() => onOpen(file)}
                 disabled={!connected && !cached && !previewSrc}
                 aria-label={'Preview ' + file.filename}>
-                {previewSrc && imgState !== 'error' ? (
-                  <img ref={imgRefCallback} src={previewSrc} alt="" decoding="async" draggable={false}
+                {previewSrc && (imgState !== 'error' || !!lastGoodSrc.current) ? (
+                  <img ref={imgRefCallback} src={previewSrc} alt=""
+                    decoding={isPreviewDecoded(file.id) || !!localPreview ? 'sync' : 'async'} draggable={false}
                     onLoad={e => {
                       const {naturalWidth: w, naturalHeight: h} = e.currentTarget
                       markPreviewDecoded(file.id)
+                      lastGoodSrc.current = e.currentTarget.currentSrc || previewSrc
                       setImgState('loaded')
                       if (w && h && (!dims || (!file.width && !file.height))) {
                         saveDims(file.id, w, h)
@@ -512,8 +524,13 @@ const MessageCard = memo(function MessageCard({
                       }
                     }}
                     onError={() => {
-                      if (ANDROID_BUNDLED && previewSrc === androidCachedPreviewUrl(file.id)) {
-                        setAndroidDiskMiss(true)
+                      if (lastGoodSrc.current) return
+                      if (connected && retryAttempt < 3) {
+                        const delay = retryAttempt === 0 ? 400 : retryAttempt === 1 ? 1000 : 2200
+                        window.clearTimeout(retryTimer.current)
+                        retryTimer.current = window.setTimeout(() => {
+                          setRetryAttempt(prev => prev + 1)
+                        }, delay)
                       } else {
                         setImgState('error')
                       }
@@ -610,6 +627,7 @@ export function Chat(props: Props) {
   const [searchMatch, setSearchMatch] = useState('')
   const [ready, setReady] = useState(false)
   const [viewport, setViewport] = useState(() => ({w: window.innerWidth, h: window.innerHeight}))
+  const [outbox, setOutbox] = useState<OutboxItem[]>(readOutbox)
 
   // Track viewport changes cleanly (debounced resize / rotation).
   useEffect(() => {
@@ -622,37 +640,46 @@ export function Chat(props: Props) {
     return () => { window.removeEventListener('resize', onResize); window.clearTimeout(timer) }
   }, [])
 
-  // Only animate messages that arrive strictly newer than the latest seen message (never paginated older history!).
+  // Only animate messages that arrive strictly newer than the latest seen message (never paginated older history
+  // and never pending uploads/outbox items transitioning to delivered).
   const newestKeyRef = useRef<string>('')
   const knownIds = useRef<Set<string> | null>(null)
   const freshIds = useRef(new Set<string>())
   if (knownIds.current === null) {
-    knownIds.current = new Set(timeline.messages.map(m => m.id))
+    knownIds.current = new Set([
+      ...timeline.messages.map(m => m.id),
+      ...queue.jobs.map(j => j.id),
+      ...outbox.map(o => o.id),
+    ])
     const last = timeline.messages[timeline.messages.length - 1]
     newestKeyRef.current = last ? messageSortKey(last) : ''
-  } else if (ready) {
-    const added: string[] = []
-    for (const m of timeline.messages) {
-      if (!knownIds.current.has(m.id)) {
-        knownIds.current.add(m.id)
-        const key = messageSortKey(m)
-        if (!newestKeyRef.current || key.localeCompare(newestKeyRef.current) > 0) {
-          freshIds.current.add(m.id)
-          added.push(m.id)
-          newestKeyRef.current = key
+  } else {
+    for (const j of queue.jobs) knownIds.current.add(j.id)
+    for (const o of outbox) knownIds.current.add(o.id)
+    if (ready) {
+      const added: string[] = []
+      for (const m of timeline.messages) {
+        if (!knownIds.current.has(m.id)) {
+          knownIds.current.add(m.id)
+          const key = messageSortKey(m)
+          if (!newestKeyRef.current || key.localeCompare(newestKeyRef.current) > 0) {
+            freshIds.current.add(m.id)
+            added.push(m.id)
+            newestKeyRef.current = key
+          }
         }
       }
-    }
-    if (added.length) {
-      window.setTimeout(() => {
-        for (const id of added) freshIds.current.delete(id)
-      }, 450)
-    }
-  } else {
-    for (const m of timeline.messages) {
-      knownIds.current.add(m.id)
-      const key = messageSortKey(m)
-      if (!newestKeyRef.current || key.localeCompare(newestKeyRef.current) > 0) newestKeyRef.current = key
+      if (added.length) {
+        window.setTimeout(() => {
+          for (const id of added) freshIds.current.delete(id)
+        }, 450)
+      }
+    } else {
+      for (const m of timeline.messages) {
+        knownIds.current.add(m.id)
+        const key = messageSortKey(m)
+        if (!newestKeyRef.current || key.localeCompare(newestKeyRef.current) > 0) newestKeyRef.current = key
+      }
     }
   }
 
@@ -686,7 +713,6 @@ export function Chat(props: Props) {
     }
   }, [props.active, props.notificationFile, props.onOpenedNotification, timeline.messages, timeline.connected])
 
-  const [outbox, setOutbox] = useState<OutboxItem[]>(readOutbox)
   const flushingOutbox = useRef(false)
   const scroller = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -759,7 +785,7 @@ export function Chat(props: Props) {
         next.push({key: 'pending-batch-' + job.batch, date: display, type: 'pending-batch', jobs: list, createdAt})
       } else {
         if (date !== previous) { next.push({key: 'day-' + date, date: display, type: 'date'}); previous = date }
-        next.push({key: 'pending-' + job.id, date: display, type: 'pending-file', job, createdAt})
+        next.push({key: job.id, date: display, type: 'pending-file', job, createdAt})
       }
     }
     return next
@@ -772,7 +798,7 @@ export function Chat(props: Props) {
     if (row.type === 'pending-batch') return 108
     if (row.type === 'pending-file') {
       if (jobKind(row.job) === 'photo') {
-        const dims = row.job.width && row.job.height ? {w: row.job.width, h: row.job.height} : undefined
+        const dims = row.job.width && row.job.height ? {w: row.job.width, h: row.job.height} : readDims(row.job.id)
         return computePhotoBox(dims, viewport.w, viewport.h).height + 42
       }
       return row.job.state === 'sending' ? 96 : 84

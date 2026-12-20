@@ -8,7 +8,40 @@ const inflightPreview = new Map<string, Promise<string>>()
 const decodedPreviewIds = new Set<string>()
 const warmQueue: string[] = []
 const warmedUrls = new Set<string>()
+const failedWarmUrls = new Set<string>()
 let warming = false
+
+const DIMS_KEY = 'lt:preview-dims'
+const dimsCache: Record<string, {w: number; h: number}> = (() => {
+  try { return JSON.parse(localStorage.getItem(DIMS_KEY) || '{}') } catch { return {} }
+})()
+let dimsSaveTimer: number | undefined
+
+export function readDims(id: string): {w: number; h: number} | undefined {
+  return dimsCache[id]
+}
+
+export function saveDims(id: string, w: number, h: number) {
+  if (!id || w <= 0 || h <= 0) return
+  const prev = dimsCache[id]
+  if (prev && prev.w === w && prev.h === h) return
+  dimsCache[id] = {w, h}
+  if (dimsSaveTimer !== undefined) return
+  dimsSaveTimer = window.setTimeout(() => {
+    dimsSaveTimer = undefined
+    try {
+      const keys = Object.keys(dimsCache)
+      if (keys.length > 400) {
+        for (const old of keys.slice(0, keys.length - 400)) delete dimsCache[old]
+      }
+      localStorage.setItem(DIMS_KEY, JSON.stringify(dimsCache))
+    } catch {}
+  }, 600)
+}
+
+export function clearFailedWarms() {
+  failedWarmUrls.clear()
+}
 
 export function isPreviewDecoded(id: string): boolean {
   return decodedPreviewIds.has(id)
@@ -30,18 +63,29 @@ function drainWarmQueue() {
   const next = () => {
     while (active < maxConcurrent && warmQueue.length) {
       const url = warmQueue.shift()!
-      if (warmedUrls.has(url)) continue
-      warmedUrls.add(url)
-      if (warmedUrls.size > 400) {
-        const oldest = warmedUrls.values().next().value
-        if (oldest !== undefined) warmedUrls.delete(oldest)
-      }
+      if (warmedUrls.has(url) || failedWarmUrls.has(url)) continue
       active++
       const img = new Image()
       img.decoding = 'async'
-      const done = () => { active--; next() }
-      img.onload = done
-      img.onerror = done
+      img.onload = () => {
+        warmedUrls.add(url)
+        failedWarmUrls.delete(url)
+        if (warmedUrls.size > 400) {
+          const oldest = warmedUrls.values().next().value
+          if (oldest !== undefined) warmedUrls.delete(oldest)
+        }
+        active--
+        next()
+      }
+      img.onerror = () => {
+        failedWarmUrls.add(url)
+        if (failedWarmUrls.size > 400) {
+          const oldest = failedWarmUrls.values().next().value
+          if (oldest !== undefined) failedWarmUrls.delete(oldest)
+        }
+        active--
+        next()
+      }
       img.src = url
     }
     if (active === 0) warming = false
@@ -51,7 +95,7 @@ function drainWarmQueue() {
 
 export function warmPreviewUrls(urls: {id: string; url: string}[]) {
   for (const item of urls) {
-    if (!item.url || decodedPreviewIds.has(item.id) || warmedUrls.has(item.url)) continue
+    if (!item.url || decodedPreviewIds.has(item.id) || warmedUrls.has(item.url) || failedWarmUrls.has(item.url)) continue
     warmQueue.push(item.url)
   }
   drainWarmQueue()
@@ -66,7 +110,7 @@ export function peekPreviewUrl(id: string): string {
   return hit.url
 }
 
-function storePreviewUrl(id: string, url: string, revoke: boolean) {
+export function storePreviewUrl(id: string, url: string, revoke: boolean) {
   const existing = previewUrlMap.get(id)
   if (existing && existing.url !== url && existing.revoke) {
     URL.revokeObjectURL(existing.url)

@@ -3,7 +3,7 @@ import {api, ApiError, fileUrl, messageOrder, TEMP_THREAD_ID, type Delta, type H
 import {hasPreloadedMessages, peekMessagesForThread, readMessages, readMessagesForThread, readMeta, removeCached, updateMessages, writeMeta} from '../../shared/storage'
 import {apiOrigin, isBundledAndroidApp, probeWithTimeout, saveHostOrigin, wsOrigin} from '../../../../android'
 import {cacheFile} from '../transfers/files'
-import {androidCachedPreviewUrl, warmPreviewUrls} from '../transfers/previewCache'
+import {androidCachedPreviewUrl, clearFailedWarms, warmPreviewUrls} from '../transfers/previewCache'
 
 const BUCKET_SIZE = 80
 const ANDROID_BUNDLED = isBundledAndroidApp()
@@ -292,6 +292,7 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
           lastAlive = Date.now()
           syncBackoff = 1000
           nextSyncAt = 0
+          clearFailedWarms()
           setConnected(true)
           if (socket?.readyState === WebSocket.OPEN) wsBackoff = 1000
           setHistoryError('')

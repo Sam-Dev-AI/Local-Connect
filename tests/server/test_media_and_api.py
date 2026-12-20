@@ -247,7 +247,7 @@ def test_direct_and_parallel_chunk_uploads(isolated_client):
     phone = TestClient(app, base_url=headers["Origin"])
     assert phone.post("/api/pairings/redeem", json={"token": token, "name": "Fast phone"}, headers=headers).is_success
 
-    # 1. Direct single-shot upload
+    # 1. Direct single-shot upload (text)
     direct_id = str(uuid4())
     small_data = b"fast direct payload"
     small_sha = hashlib.sha256(small_data).hexdigest()
@@ -255,6 +255,38 @@ def test_direct_and_parallel_chunk_uploads(isolated_client):
     assert res.status_code == 200, res.text
     assert res.json()["state"] == "complete"
     assert owner.get(f"/api/files/{direct_id}").content == small_data
+
+    # 1b. Direct photo upload returns preview + exact dimensions synchronously (zero gray placeholder)
+    photo_id = str(uuid4())
+    img_buf = io.BytesIO()
+    Image.new("RGB", (540, 1200), "#2f6a52").save(img_buf, "JPEG")
+    photo_bytes = img_buf.getvalue()
+    photo_sha = hashlib.sha256(photo_bytes).hexdigest()
+    p_res = owner.post(
+        f"/api/transfers/direct/{photo_id}?filename=shot.jpg&sha256={photo_sha}",
+        content=photo_bytes,
+        headers=headers,
+    )
+    assert p_res.status_code == 200, p_res.text
+    p_att = p_res.json()["message"]["attachment"]
+    assert p_att["has_preview"] is True
+    assert p_att["width"] == 540
+    assert p_att["height"] == 1200
+    assert owner.get(f"/api/files/{photo_id}/preview").status_code == 200
+
+    # 1c. Chunked photo upload returns preview + exact dimensions synchronously on /finish
+    cphoto_id = str(uuid4())
+    c1, c2 = photo_bytes[:len(photo_bytes) // 2], photo_bytes[len(photo_bytes) // 2:]
+    assert owner.put(f"/api/transfers/{cphoto_id}", json={"filename": "chunked.jpg", "size": len(photo_bytes)}, headers=headers).is_success
+    assert owner.patch(f"/api/transfers/{cphoto_id}?offset=0&parallel=1", content=c1, headers=headers).is_success
+    assert owner.patch(f"/api/transfers/{cphoto_id}?offset={len(c1)}&parallel=1", content=c2, headers=headers).is_success
+    c_done = owner.post(f"/api/transfers/{cphoto_id}/finish", json={"sha256": photo_sha}, headers=headers)
+    assert c_done.status_code == 200, c_done.text
+    c_att = c_done.json()["message"]["attachment"]
+    assert c_att["has_preview"] is True
+    assert c_att["width"] == 540
+    assert c_att["height"] == 1200
+    assert owner.get(f"/api/files/{cphoto_id}/preview").status_code == 200
 
     # 2. Out-of-order parallel chunk upload
     par_id = str(uuid4())
