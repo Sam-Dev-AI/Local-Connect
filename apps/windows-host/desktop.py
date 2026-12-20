@@ -106,10 +106,46 @@ def main():
         if errors and len(errors) == len(paths):
             return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
     kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CreateEventW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p)
+    kernel.CreateEventW.restype = ctypes.c_void_p
+    kernel.OpenEventW.argtypes = (ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p)
+    kernel.OpenEventW.restype = ctypes.c_void_p
+    kernel.SetEvent.argtypes = (ctypes.c_void_p,)
+    kernel.SetEvent.restype = ctypes.c_bool
+    kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel.CloseHandle.restype = ctypes.c_bool
+    user.AllowSetForegroundWindow.argtypes = (ctypes.c_uint32,)
+    user.AllowSetForegroundWindow.restype = ctypes.c_bool
+    user.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+    user.FindWindowW.restype = ctypes.c_void_p
+    user.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    user.ShowWindow.restype = ctypes.c_bool
+    user.SetForegroundWindow.argtypes = (ctypes.c_void_p,)
+    user.SetForegroundWindow.restype = ctypes.c_bool
+    user.BringWindowToTop.argtypes = (ctypes.c_void_p,)
+    user.BringWindowToTop.restype = ctypes.c_bool
+
+    show_event_name = "Local\\LocalTransferDesktopShow"
     handle = kernel.CreateMutexW(None, False, "Local\\LocalTransferDesktop")
     if not handle or ctypes.get_last_error() == 183:
+        if mode not in {'--send', '--tray'}:
+            # Allow the running instance to take foreground focus and wake it from the tray.
+            user.AllowSetForegroundWindow(0xFFFFFFFF)
+            existing = kernel.OpenEventW(0x0002, False, show_event_name)  # EVENT_MODIFY_STATE
+            if existing:
+                try:
+                    kernel.SetEvent(existing)
+                finally:
+                    kernel.CloseHandle(existing)
+        if handle:
+            kernel.CloseHandle(handle)
         return
+    show_event = kernel.CreateEventW(None, False, False, show_event_name)
     quitting = False
     tray_icon = None
 
@@ -141,16 +177,40 @@ def main():
     window.events.closing += on_closing
 
     def show_window(icon=None, item=None):
-        window.show()
+        try:
+            window.show()
+        except Exception:
+            pass
         try:
             window.restore()
         except Exception:
             pass
+        try:
+            hwnd = user.FindWindowW(None, "Local Connect")
+            if hwnd:
+                user.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user.BringWindowToTop(hwnd)
+                user.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def watch_show_event():
+        if not show_event:
+            return
+        while not quitting:
+            result = kernel.WaitForSingleObject(show_event, 250)
+            if result == 0 and not quitting:  # WAIT_OBJECT_0
+                show_window()
 
     def quit_app(icon=None, item=None):
         nonlocal quitting
         quitting = True
         bridge.closed = True
+        if show_event:
+            try:
+                kernel.SetEvent(show_event)
+            except Exception:
+                pass
         try:
             (runtime / "stop-host").touch()
         except OSError:
@@ -225,7 +285,14 @@ def main():
     threading.Thread(target=start_tray, daemon=True).start()
     threading.Thread(target=boot_host, daemon=True).start()
     threading.Thread(target=bridge._watch_hotkey, daemon=True).start()
-    webview.start(gui="edgechromium")
+    threading.Thread(target=watch_show_event, daemon=True).start()
+    try:
+        webview.start(gui="edgechromium")
+    finally:
+        quitting = True
+        if show_event:
+            kernel.CloseHandle(show_event)
+        kernel.CloseHandle(handle)
 
 
 if __name__ == "__main__":
