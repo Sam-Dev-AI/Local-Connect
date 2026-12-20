@@ -1,12 +1,18 @@
+import base64
 import hashlib
+import ssl
 import hmac
 import secrets
 import threading
 import time
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+
+from ..infrastructure.certificates import host_certificate
 
 router = APIRouter(prefix="/api")
 COOKIE = "lt_session"
@@ -51,14 +57,27 @@ def require_owner(request: Request):
     return identity
 
 
+def can_pair(origin):
+    host = (urlsplit(origin).hostname or "").rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return True
+    return not (address.is_loopback or address.is_unspecified or address.is_link_local)
+
+
 def signed_in(request, response, db, device_id, name, is_owner):
     token = secrets.token_urlsafe(32)
     row = db.execute("""
         INSERT INTO sessions (token_hash, device_id, expires_at)
         VALUES (%s, %s, now() + interval '30 days') RETURNING expires_at
     """, (digest(token), device_id)).fetchone()
-    response.set_cookie(COOKIE, token, httponly=True, secure=request.url.scheme == "https",
-                        samesite="strict", max_age=SESSION_DAYS * 86400)
+    is_android_app = request.headers.get("origin") == "https://appassets.androidplatform.net"
+    response.set_cookie(COOKIE, token, httponly=True,
+                        secure=request.url.scheme == "https" or is_android_app,
+                        samesite="none" if is_android_app else "strict", max_age=SESSION_DAYS * 86400)
     return {"id": device_id, "name": name, "is_owner": is_owner, **row}
 
 
@@ -88,13 +107,21 @@ def redeem_owner(body: Redeem, request: Request, response: Response):
 @router.post("/pairings")
 def issue_pairing(request: Request):
     require_owner(request)
+    origin = request.app.state.public_origin
+    if not can_pair(origin):
+        raise HTTPException(409, "Connect the laptop to Wi-Fi or Ethernet and restart Local Transfer to pair a phone")
     token = secrets.token_urlsafe(32)
     with request.app.state.pool.connection() as db:
         db.execute("DELETE FROM pairings")
         row = db.execute("""
             INSERT INTO pairings VALUES (%s, now() + interval '3 minutes') RETURNING expires_at
         """, (digest(token),)).fetchone()
-    return {"url": f"{request.app.state.public_origin}/#pair={token}", **row}
+    root = host_certificate(request.app.state.runtime)
+    pin = ""
+    if root.is_file():
+        der = ssl.PEM_cert_to_DER_cert(root.read_text(encoding="ascii"))
+        pin = "&pin=" + base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+    return {"url": f"{origin}/#pair={token}{pin}", **row}
 
 
 @router.post("/pairings/redeem")
@@ -126,4 +153,5 @@ def revoke(device_id: UUID, request: Request):
     with request.app.state.pool.connection() as db:
         db.execute("UPDATE devices SET revoked_at = now() WHERE id = %s AND NOT is_owner", (device_id,))
         db.execute("DELETE FROM sessions WHERE device_id = %s AND %s <> %s", (device_id, device_id, OWNER_ID))
+        db.execute('NOTIFY local_transfer_sessions')
     return Response(status_code=204)

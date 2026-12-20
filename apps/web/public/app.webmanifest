@@ -1,11 +1,11 @@
 {
   "id": "/",
-  "name": "Local Transfer",
-  "short_name": "Local Transfer",
+  "name": "Local Connect",
+  "short_name": "Local Connect",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#101e21",
-  "theme_color": "#101e21",
+  "background_color": "#f7f6f1",
+  "theme_color": "#f7f6f1",
   "icons": [
     {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
     {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}

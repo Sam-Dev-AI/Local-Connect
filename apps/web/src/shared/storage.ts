@@ -2,14 +2,28 @@ import {openDB} from 'idb'
 import {messageOrder, type Attachment, type Message, type Session} from './api'
 
 export type MediaEntry = {id: string; sha256: string; size: number; accessed: number; pinned: boolean}
-const database = () => openDB('local-transfer', 1, {
-  upgrade(db) {
-    db.createObjectStore('metadata')
-    db.createObjectStore('messages', {keyPath: 'id'})
-    db.createObjectStore('media', {keyPath: 'id'})
-    db.createObjectStore('skipped')
-  },
-})
+export const archiveFolderName = 'Local Transfer Library'
+let cachedMessages: Message[] = []
+let messagesPreloaded = false
+let dbPromise: ReturnType<typeof openDB> | null = null
+export function peekMessages(): Message[] { return cachedMessages }
+export function hasPreloadedMessages(): boolean { return messagesPreloaded }
+const database = () => {
+  if (!dbPromise) {
+    dbPromise = openDB('local-transfer', 1, {
+      upgrade(db) {
+        db.createObjectStore('metadata')
+        db.createObjectStore('messages', {keyPath: 'id'})
+        db.createObjectStore('media', {keyPath: 'id'})
+        db.createObjectStore('skipped')
+      },
+    }).catch(error => {
+      dbPromise = null
+      throw error
+    })
+  }
+  return dbPromise
+}
 
 export async function readMeta<T>(key: string): Promise<T | undefined> {
   return (await database()).get('metadata', key)
@@ -22,17 +36,22 @@ export async function savedSession() {
   return value && Date.parse(value.expires_at) > Date.now() ? value : null
 }
 export async function readMessages() {
-  return ((await (await database()).getAll('messages')) as Message[]).sort(messageOrder)
+  const items = ((await (await database()).getAll('messages')) as Message[]).sort(messageOrder)
+  cachedMessages = items
+  messagesPreloaded = true
+  return items
 }
 export async function updateMessages(items: Message[], removed: string[] = []) {
   const tx = (await database()).transaction('messages', 'readwrite')
   for (const item of items) await tx.store.put(item)
   for (const id of removed) await tx.store.delete(id)
-  const all = await tx.store.getAll() as Message[]
+  const all = ((await tx.store.getAll()) as Message[]).sort(messageOrder)
   if (all.length > 2000) {
-    for (const {id} of all.sort(messageOrder).slice(0, all.length - 2000)) await tx.store.delete(id)
+    for (const {id} of all.slice(0, all.length - 2000)) await tx.store.delete(id)
   }
   await tx.done
+  cachedMessages = all.length > 2000 ? all.slice(all.length - 2000) : all
+  messagesPreloaded = true
 }
 
 async function mediaDir() {
@@ -74,9 +93,16 @@ export async function removeCached(id: string, skip = false) {
   if (skip) await db.put('skipped', true, id)
 }
 export async function clearPrivateStorage() {
-  try { await (await navigator.storage.getDirectory()).removeEntry('attachments', {recursive: true}) } catch {}
+  try {
+    const storage = await navigator.storage.getDirectory()
+    for (const folder of ['attachments', archiveFolderName]) {
+      await storage.removeEntry(folder, {recursive: true}).catch(() => {})
+    }
+  } catch {}
   const db = await database()
   for (const name of ['metadata', 'messages', 'media', 'skipped']) await db.clear(name)
+  cachedMessages = []
+  messagesPreloaded = false
 }
 export async function storeFile(attachment: Attachment, bytes: ReadableStream<Uint8Array>, pinned: boolean) {
   const directory = await mediaDir()

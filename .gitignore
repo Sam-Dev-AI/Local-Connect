@@ -9,3 +9,11 @@ __pycache__/
 *.log
 playwright-report/
 test-results/
+.code-review-graph/
+apps/android/native/local-transfer-debug.jks
+apps/android/native/build/
+apps/windows-host/build/
+apps/windows-host/dist/
+apps/android/apk/*.apk
+Local Transfer.exe
+Local Connect.exe

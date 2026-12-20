@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#285740</item>
+        <item name="android:colorPrimaryDark">#204732</item>
+        <item name="android:colorAccent">#285740</item>
+        <item name="android:windowBackground">#f7f6f1</item>
+        <item name="android:statusBarColor">#f7f6f1</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:fitsSystemWindows">true</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

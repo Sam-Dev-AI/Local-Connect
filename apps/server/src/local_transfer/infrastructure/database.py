@@ -26,3 +26,4 @@ def record_change(db, message_id):
     # Serialize sequence assignment through commit so a cursor cannot skip a delayed writer.
     db.execute("SELECT pg_advisory_xact_lock(7154202)")
     db.execute("INSERT INTO changes (message_id) VALUES (%s)", (message_id,))
+    db.execute("NOTIFY local_transfer_changes")

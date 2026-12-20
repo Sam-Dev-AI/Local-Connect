@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Local Connect</title>
+  <style>
+    :root {
+      --canvas: #f7f6f1;
+      --surface: #fefdfa;
+      --line: #e3e2d8;
+      --ink: #242d27;
+      --muted: #5d685f;
+      --accent: #285740;
+      --accent-soft: #eaf0e7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--canvas);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .card {
+      width: min(100%, 420px);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 4px 18px rgba(36,45,39,0.06);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 8px; font-size: 21px; letter-spacing: -0.02em; }
+    p { margin: 0 0 16px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    input {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      font: inherit;
+      font-size: 14px;
+      background: #fff;
+      color: var(--ink);
+      margin-bottom: 12px;
+    }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      min-height: 44px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .primary { background: var(--accent); color: #fff; flex: 1; }
+    .secondary { background: #fff; color: var(--ink); border-color: var(--line); }
+    .status { margin-top: 12px; font-size: 13px; color: var(--accent); min-height: 18px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">Local network</div>
+    <h1 id="title">Connect to your laptop</h1>
+    <p id="desc">Start Local Connect on your Windows laptop on the same Wi-Fi, then enter the Server address or pairing link below.</p>
+    <label for="host-input">Server address or pairing URL</label>
+    <input id="host-input" type="url" placeholder="https://192.168.1.10:8443" autocomplete="off">
+    <div class="actions">
+      <button class="primary" type="button" onclick="connectNow()">Connect</button>
+      <button class="secondary" type="button" onclick="retrySaved()">Retry</button>
+    </div>
+    <div class="status" id="status" role="status"></div>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const saved = params.get('host') || '';
+    const offline = params.get('offline') === '1';
+    const input = document.getElementById('host-input');
+    const status = document.getElementById('status');
+    if (saved) input.value = saved;
+    if (offline && saved) {
+      document.getElementById('title').textContent = 'Laptop is offline';
+      document.getElementById('desc').textContent = 'Waiting for Local Connect on your laptop. Reconnecting automatically when it comes online.';
+      status.textContent = 'Checking ' + saved + ' ...';
+    }
+    function connectNow() {
+      const value = input.value.trim();
+      if (!value) { status.textContent = 'Enter a server address first.'; return; }
+      const url = /^https?:\/\//i.test(value) ? value : 'https://' + value;
+      if (window.LocalTransferHost) {
+        window.LocalTransferHost.saveAndOpen(url);
+      } else {
+        location.href = url;
+      }
+    }
+    function retrySaved() {
+      if (window.LocalTransferHost) window.LocalTransferHost.retry();
+      else connectNow();
+    }
+    if (offline && saved) {
+      setInterval(() => {
+        if (window.LocalTransferHost) window.LocalTransferHost.probeSaved();
+      }, 1200);
+    }
+  </script>
+</body>
+</html>

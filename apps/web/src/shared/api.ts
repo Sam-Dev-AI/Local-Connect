@@ -1,6 +1,11 @@
+import {apiOrigin} from '../../../android'
+
 export type Session = {id: string; name: string; is_owner: boolean; expires_at: string}
-export type Attachment = {id: string; filename: string; size: number; mime: string; kind: string; sha256: string; has_preview: boolean}
-export type Message = {id: string; body: string; device_id: string; device_name: string; created_at: string; deleted_at: string | null; attachment: Attachment | null}
+export type Attachment = {
+  id: string; filename: string; size: number; mime: string; kind: string; sha256: string; has_preview: boolean
+  width?: number | null; height?: number | null
+}
+export type Message = {id: string; body: string; device_id: string; device_name: string; created_at: string; deleted_at: string | null; attachment: Attachment | null; recipient_id?: string | null; batch_id?: string | null; delivered_at?: string | null}
 export type History = {items: Message[]; before: string | null; has_newer: boolean}
 export type Change = {seq: number; id: string; message: Message | null}
 export type Delta = {cursor: number; events: Change[]; more: boolean}
@@ -10,10 +15,67 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
-export async function api<T>(url: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch('/api' + url, {
-    method, headers: body === undefined ? undefined : {'Content-Type': 'application/json'},
+type NativeApiWindow = Window & {
+  LocalTransferHost?: {
+    apiRequest?: (reqId: string, fullUrl: string, method: string, jsonBody: string) => void
+    apiRequestWithTimeout?: (reqId: string, fullUrl: string, method: string, jsonBody: string, timeoutMs: number) => void
+  }
+  __ltApiCallback?: (reqId: string, status: number, body: string, error: string) => void
+}
+
+const pendingApi = new Map<string, {resolve: (res: {status: number; body: string}) => void; reject: (err: Error) => void}>()
+
+if (typeof window !== 'undefined') {
+  const w = window as NativeApiWindow
+  w.__ltApiCallback = (reqId, status, body, error) => {
+    const job = pendingApi.get(reqId)
+    if (!job) return
+    pendingApi.delete(reqId)
+    if (error || status === 0) job.reject(new Error(error || 'Network error'))
+    else job.resolve({status, body})
+  }
+}
+
+export async function api<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+  const base = apiOrigin()
+  if (location.hostname === 'appassets.androidplatform.net' && !base) {
+    throw new Error('Scan a QR code or enter your laptop address to connect.')
+  }
+  const fullUrl = base + '/api' + url
+  const bridge = (window as NativeApiWindow).LocalTransferHost
+  if (location.hostname === 'appassets.androidplatform.net' && (bridge?.apiRequestWithTimeout || bridge?.apiRequest)) {
+    const reqId = crypto.randomUUID()
+    const res = await new Promise<{status: number; body: string}>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      const onAbort = () => {
+        pendingApi.delete(reqId)
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      signal?.addEventListener('abort', onAbort, {once: true})
+      pendingApi.set(reqId, {
+        resolve: val => { signal?.removeEventListener('abort', onAbort); resolve(val) },
+        reject: err => { signal?.removeEventListener('abort', onAbort); reject(err) },
+      })
+      const payload = body === undefined ? '' : JSON.stringify(body)
+      if (bridge.apiRequestWithTimeout) bridge.apiRequestWithTimeout(reqId, fullUrl, method, payload, timeoutMs ?? 30000)
+      else bridge.apiRequest!(reqId, fullUrl, method, payload)
+    })
+    if (res.status < 200 || res.status >= 300) {
+      let detail = 'The request did not finish'
+      try { const data = JSON.parse(res.body); if (typeof data?.detail === 'string') detail = data.detail } catch {}
+      throw new ApiError(res.status, detail)
+    }
+    return res.status === 204 ? undefined as T : JSON.parse(res.body)
+  }
+  const response = await fetch(fullUrl, {
+    method,
+    credentials: 'include',
+    headers: body === undefined ? undefined : {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   })
   if (!response.ok) {
     const data = await response.json().catch(() => null)
@@ -23,20 +85,7 @@ export async function api<T>(url: string, method = 'GET', body?: unknown): Promi
 }
 
 export function fileUrl(id: string, mode?: 'preview' | 'inline') {
-  return '/api/files/' + id + (mode === 'preview' ? '/preview' : mode === 'inline' ? '?inline=true' : '')
-}
-
-export function upload(file: File, id: string, onProgress: (progress: TransferProgress) => void): Promise<Message> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    const start = performance.now()
-    xhr.open('PUT', '/api/uploads/' + id + '?filename=' + encodeURIComponent(file.name))
-    xhr.responseType = 'json'
-    xhr.upload.onprogress = ({loaded}) => onProgress({loaded, total: file.size, speed: loaded / Math.max((performance.now() - start) / 1000, .1)})
-    xhr.onload = () => xhr.status === 201 ? resolve(xhr.response) : reject(new ApiError(xhr.status, xhr.response?.detail ?? 'Upload failed'))
-    xhr.onerror = () => reject(new Error('Connection lost. Select the file again to retry.'))
-    xhr.send(file)
-  })
+  return apiOrigin() + '/api/files/' + id + (mode === 'preview' ? '/preview' : mode === 'inline' ? '?inline=true' : '')
 }
 
 export function sizeLabel(size: number) {

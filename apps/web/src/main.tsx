@@ -1,33 +1,88 @@
-import {useCallback, useEffect, useState} from 'react'
+import {Suspense, lazy, useCallback, useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Archive, ArrowDownUp, CircleDot, Laptop, LoaderCircle, MessageSquare, Search, Wifi, WifiOff, X} from 'lucide-react'
-import {Connection} from './features/connection/Connection'
+import {AnimatePresence, MotionConfig, motion} from 'framer-motion'
+import {ArrowDownUp, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
+import {useDelivery} from './features/transfers/Delivery'
+import {AndroidUpdate} from './features/connection/AndroidUpdate'
 import {Chat} from './features/chat/Chat'
-import {Library} from './features/library/Library'
+import {useDeviceArchive} from './features/library/useDeviceArchive'
+
+const Connection = lazy(() => import('./features/connection/Connection').then(m => ({default: m.Connection})))
+const Library = lazy(() => import('./features/library/Library').then(m => ({default: m.Library})))
 import {useTimeline} from './features/chat/useTimeline'
 import {api, ApiError, type Session} from './shared/api'
-import {clearPrivateStorage, readMeta, savedSession, writeMeta} from './shared/storage'
+import {clearPrivateStorage, readMessages, readMeta, savedSession, writeMeta} from './shared/storage'
+import {isBundledAndroidApp, probeWithTimeout, saveHostOrigin, savedHostOrigin} from '../../android'
+import {useInstallPrompt} from './shared/useInstallPrompt'
 import './styles.css'
 
 type Page = 'chat' | 'connection' | 'library' | 'trash'
-const nav = [{id: 'chat', label: 'Chat', icon: MessageSquare}, {id: 'connection', label: 'Connection', icon: Wifi},
-  {id: 'library', label: 'Library', icon: Search}, {id: 'trash', label: 'Trash', icon: Archive}] as const
+const nav = [
+  {id: 'chat', label: 'Chat', icon: MessageSquare},
+  {id: 'connection', label: 'Connection', icon: Wifi},
+  {id: 'library', label: 'Library', icon: FolderOpen},
+  {id: 'trash', label: 'Trash', icon: Trash2},
+] as const
 
-function Frame({page, setPage, session, connected, children}: {
+function Frame({page, setPage, session, connected, searchOpen, onSearch, children}: {
   page: Page; setPage: (page: Page) => void; session: Session | null; connected: boolean; children: React.ReactNode
+  searchOpen?: boolean; onSearch?: () => void
 }) {
   const current = nav.find(item => item.id === page)!
-  return <div className="layout">
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      const preference = localStorage.getItem('lt.sidebarCollapsed')
+      if (preference !== null) return preference === 'true'
+    } catch {}
+    return matchMedia('(max-width: 960px)').matches
+  })
+  const androidApp = isBundledAndroidApp()
+  const DeviceIcon = session?.is_owner ? Laptop : Smartphone
+  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose
+  const toggleLabel = collapsed ? 'Expand sidebar' : 'Collapse sidebar'
+
+  function toggleSidebar() {
+    const next = !collapsed
+    setCollapsed(next)
+    try { localStorage.setItem('lt.sidebarCollapsed', String(next)) } catch {}
+  }
+
+  return <div className={'layout' + (collapsed ? ' sidebar-collapsed' : '')}>
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark"><ArrowDownUp size={24}/></div><div><strong>Local Transfer</strong><small>Personal workspace</small></div></div>
-      <nav aria-label="Main navigation">{nav.map(({id, label, icon: Icon}) => <button key={id} className={id === page ? 'active' : ''}
-        aria-current={id === page ? 'page' : undefined} disabled={!session && id !== 'connection'} onClick={() => setPage(id)}><Icon size={20}/><span>{label}</span></button>)}</nav>
-      <div className="sidebar-end"><span className="side-icon"><Laptop size={19}/></span><div><strong>{session?.is_owner ? 'Windows host' : session ? 'Android device' : 'Unpaired device'}</strong><small>{connected ? 'Connected locally' : 'Connection required'}</small></div></div>
+      <div className="brand"><span className="brand-mark"><ArrowDownUp size={21}/></span><strong className="sidebar-label">Local Connect</strong></div>
+      <nav id="main-navigation" aria-label="Main navigation">{nav.map(({id, label, icon: Icon}) => <motion.button key={id} className={id === page ? 'active' : ''}
+        title={collapsed ? label : undefined} aria-label={label} aria-current={id === page ? 'page' : undefined}
+        disabled={!session && id !== 'connection'} onClick={() => setPage(id)}
+        whileTap={!session && id !== 'connection' ? undefined : {scale: 0.96}}
+        transition={{type: 'spring', stiffness: 480, damping: 32}}>
+        {id === page && <motion.span layoutId="nav-active-pill" className="nav-active-pill" transition={{type: 'spring', stiffness: 460, damping: 36}}/>}
+        <Icon size={19}/><span className="sidebar-label">{label}</span></motion.button>)}</nav>
+      <div className="sidebar-end" title={session?.name ?? 'Unpaired device'}>
+        <span className="side-icon"><DeviceIcon size={19}/></span>
+        <span className="sidebar-label">{session ? 'This device' : 'Unpaired device'}</span>
+      </div>
     </aside>
     <main className="main">
       <header className="topbar">
-        <div className="top-title"><span className="top-icon"><current.icon size={21}/></span><div><strong>{page === 'chat' ? 'Personal chat' : current.label}</strong><small>{page === 'chat' ? 'Messages and files across your devices' : 'Local Transfer'}</small></div></div>
-        <span className={'connection-pill' + (connected ? ' online' : '')}>{connected ? <CircleDot size={13}/> : <WifiOff size={14}/>} {connected ? 'Connected' : 'Offline'}</span>
+        <button className="icon-button sidebar-toggle" type="button" title={toggleLabel} aria-label={toggleLabel}
+          aria-controls="main-navigation" aria-expanded={!collapsed} onClick={toggleSidebar}><ToggleIcon size={19}/></button>
+        <div className="top-title"><current.icon size={19} aria-hidden="true"/>
+          {page === 'chat' ? <h1>{current.label}</h1> : <strong>{current.label}</strong>}
+        </div>
+        <div className="topbar-actions">
+          {page === 'chat' && onSearch && <button className="icon-button" type="button" title="Search chat"
+            aria-label="Search chat" aria-expanded={searchOpen} aria-controls={searchOpen ? 'chat-search' : undefined}
+            onClick={onSearch}><Search size={20}/></button>}
+          {androidApp && <AndroidUpdate sessionId={session?.id}/>}
+          {session && !session.is_owner && (
+            <button type="button" className={'host-status ' + (connected ? 'online' : 'offline')}
+              title={connected ? 'Connected to host' : 'Not connected to host'}
+              aria-label={connected ? 'Connected to host' : 'Not connected to host'}
+              onClick={() => setPage('connection')}>
+              <span className="host-status-dot" aria-hidden="true"/>
+            </button>
+          )}
+        </div>
       </header>
       {children}
     </main>
@@ -36,11 +91,31 @@ function Frame({page, setPage, session, connected, children}: {
 
 function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onUnauthorized: () => void; initialPage: Page}) {
   const [page, setPage] = useState<Page>(initialPage)
+  const [notificationFile, setNotificationFile] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
   const [toast, setToast] = useState('')
   const [timezone, setTimezone] = useState('Asia/Kolkata')
   const [mobile, setMobile] = useState(() => /Android/i.test(navigator.userAgent))
+  const [installDismissed, setInstallDismissed] = useState(false)
+  const {canInstall, promptInstall} = useInstallPrompt()
   const timeline = useTimeline(session, mobile && !session.is_owner, onUnauthorized)
+  useDelivery(timeline.messages, session, timeline.connected)
+  useEffect(() => {
+    const open = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail
+      if (!id) return
+      setPage('chat')
+      setNotificationFile(id)
+      if (!timeline.connected || timeline.messages.some(message => message.id === id)) setFocus(id)
+      else void timeline.jump(id).then(() => setFocus(id)).catch(error => setToast(error.message))
+    }
+    window.addEventListener('lt:open-message', open)
+    const pending = (window as Window & {LocalTransferHost?: {consumeOpenMessage?: () => string}}).LocalTransferHost?.consumeOpenMessage?.()
+    if (pending) open(new CustomEvent('lt:open-message', {detail: pending}))
+    return () => window.removeEventListener('lt:open-message', open)
+  }, [timeline.connected, timeline.messages, timeline.jump])
+  const deviceArchive = useDeviceArchive(!session.is_owner, timeline.connected)
   const onFocused = useCallback(() => setFocus(null), [])
   useEffect(() => {
     const ua = (navigator as Navigator & {userAgentData?: {mobile?: boolean}}).userAgentData
@@ -63,20 +138,72 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
     return () => window.clearInterval(timer)
   }, [session.expires_at, onUnauthorized])
 
-  function choose(next: Page) { setPage(next); setFocus(null) }
-  return <Frame page={page} setPage={choose} session={session} connected={timeline.connected}>
-    {page === 'chat' && <Chat timeline={timeline} session={session} mobile={mobile} timezone={timezone}
-      notify={setToast} focus={focus} onFocused={onFocused}/>}
-    {page === 'connection' && <Connection session={session} connected={timeline.connected} notice="" retry={timeline.retry} onChat={() => choose('chat')}/>}
-    {(page === 'library' || page === 'trash') && <Library mode={page} connected={timeline.connected} timezone={timezone} revision={timeline.revision}
-      notify={setToast} onRestore={timeline.retry} jump={async id => {
-        if (timeline.connected) await timeline.jump(id)
-        else if (!timeline.messages.some(message => message.id === id)) throw new Error('Reconnect to open this message in chat.')
-        setFocus(id)
-        setPage('chat')
-      }}/>}
-    {toast && <div className="toast" role="status"><span>{toast}</span><button className="icon-button" title="Dismiss" onClick={() => setToast('')}><X size={16}/></button></div>}
+  function choose(next: Page) { setPage(next); setFocus(null); setSearchOpen(false) }
+  return <Frame page={page} setPage={choose} session={session} connected={timeline.connected} searchOpen={searchOpen}
+    onSearch={() => setSearchOpen(open => !open)}>
+    {canInstall && mobile && !session.is_owner && !isBundledAndroidApp() && !installDismissed && (
+      <div className="install-banner" role="region" aria-label="Install app">
+        <span>Install Local Connect on your phone for instant access.</span>
+        <div className="install-banner-actions">
+          <button className="button primary" type="button" onClick={() => void promptInstall()}>Install app</button>
+          <button className="icon-button" type="button" aria-label="Dismiss install prompt" onClick={() => setInstallDismissed(true)}><X size={16}/></button>
+        </div>
+      </div>
+    )}
+    <div className={'tab-panel' + (page === 'chat' ? ' active' : '')} aria-hidden={page !== 'chat'}>
+      <Chat timeline={timeline} session={session} mobile={mobile} timezone={timezone} active={page === 'chat'}
+        notify={setToast} focus={focus} onFocused={onFocused} searchOpen={searchOpen && page === 'chat'}
+        onSearchClose={() => setSearchOpen(false)} notificationFile={notificationFile} onOpenedNotification={() => setNotificationFile(null)}/>
+    </div>
+    <div className={'tab-panel' + (page === 'connection' ? ' active' : '')} aria-hidden={page !== 'connection'}>
+      <Suspense fallback={null}>
+        <Connection session={session} connected={timeline.connected} notice="" retry={timeline.retry} onChat={() => choose('chat')}/>
+      </Suspense>
+    </div>
+    <div className={'tab-panel' + (page === 'library' ? ' active' : '')} aria-hidden={page !== 'library'}>
+      <Suspense fallback={null}>
+        <Library mode="library" owner={session.is_owner} deviceArchive={deviceArchive} connected={timeline.connected} timezone={timezone}
+          revision={timeline.fileRevision}
+          notify={setToast} onRestore={timeline.retry} jump={async id => {
+            if (timeline.connected) await timeline.jump(id)
+            else if (!timeline.messages.some(message => message.id === id)) throw new Error('Reconnect to open this message in chat.')
+            setFocus(id)
+            setPage('chat')
+          }}/>
+      </Suspense>
+    </div>
+    <div className={'tab-panel' + (page === 'trash' ? ' active' : '')} aria-hidden={page !== 'trash'}>
+      <Suspense fallback={null}>
+        <Library mode="trash" owner={session.is_owner} deviceArchive={deviceArchive} connected={timeline.connected} timezone={timezone}
+          revision={timeline.revision}
+          notify={setToast} onRestore={timeline.retry} jump={async id => {
+            if (timeline.connected) await timeline.jump(id)
+            else if (!timeline.messages.some(message => message.id === id)) throw new Error('Reconnect to open this message in chat.')
+            setFocus(id)
+            setPage('chat')
+          }}/>
+      </Suspense>
+    </div>
+    <AnimatePresence>
+      {toast && <motion.div key="toast" className="toast" role="status"
+        initial={{opacity: 0, y: -8, scale: 0.96}}
+        animate={{opacity: 1, y: 0, scale: 1}}
+        exit={{opacity: 0, y: -6, scale: 0.96}}
+        transition={{duration: 0.16}}>
+        <span>{toast}</span><button className="icon-button" title="Dismiss" onClick={() => setToast('')}><X size={16}/></button>
+      </motion.div>}
+    </AnimatePresence>
   </Frame>
+}
+
+function readLaunchTokens() {
+  const hash = new URLSearchParams(location.hash.slice(1))
+  const search = new URLSearchParams(location.search)
+  const originParam = search.get('origin')
+  if (originParam) saveHostOrigin(originParam)
+  const tokens = {owner: hash.get('owner'), pair: hash.get('pair') || search.get('pair')}
+  if (tokens.owner || tokens.pair || originParam) history.replaceState(null, '', location.pathname)
+  return tokens
 }
 
 function App() {
@@ -84,13 +211,31 @@ function App() {
   const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState('')
   const [initialPage, setInitialPage] = useState<Page>('chat')
-  const [tokens] = useState(() => {
-    const hash = new URLSearchParams(location.hash.slice(1))
-    const data = {owner: hash.get('owner'), pair: hash.get('pair')}
-    if (data.owner || data.pair) history.replaceState(null, '', location.pathname + location.search)
-    return data
-  })
+  const [tokens, setTokens] = useState(readLaunchTokens)
   const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    function openPairing() {
+      const next = readLaunchTokens()
+      if (!next.owner && !next.pair) return
+      setRetry(0)
+      setTokens(next)
+    }
+    function onPairEvent(event: Event) {
+      const detail = (event as CustomEvent<{origin: string; pairToken: string | null; pin?: string | null}>).detail
+      if (!detail?.origin) return
+      const native = (window as Window & {LocalTransferHost?: {setPairing?: (origin: string, pin: string) => void}}).LocalTransferHost
+      if (detail.pin && detail.pairToken) native?.setPairing?.(detail.origin, detail.pin)
+      saveHostOrigin(detail.origin)
+      setRetry(value => detail.pairToken ? 0 : value + 1)
+      setTokens({owner: null, pair: detail.pairToken})
+    }
+    window.addEventListener('hashchange', openPairing)
+    window.addEventListener('lt:pair', onPairEvent)
+    return () => {
+      window.removeEventListener('hashchange', openPairing)
+      window.removeEventListener('lt:pair', onPairEvent)
+    }
+  }, [])
   const unauthorized = useCallback(() => {
     setSession(null)
     setNotice('This session ended. Open the launcher on your laptop or scan a new QR code on your phone.')
@@ -99,11 +244,22 @@ function App() {
   useEffect(() => {
     let live = true
     async function connect() {
-      setLoading(true)
+      const token = retry === 0 ? tokens.owner ?? tokens.pair : null
+      const cached = token ? null : await savedSession().catch(() => null)
+      if (cached) await readMessages().catch(() => [])
+      if (!live) return
+      if (cached) {
+        setSession(cached)
+        setLoading(false)
+      } else {
+        setLoading(true)
+      }
       try {
-        const token = retry === 0 ? tokens.owner ?? tokens.pair : null
         const url = tokens.owner ? '/owner' : '/pairings/redeem'
-        const signed = token ? await api<Session>(url, 'POST', {token}) : await api<Session>('/session')
+        const signed = token
+          ? await probeWithTimeout(signal => api<Session>(url, 'POST', {token}, signal, 4000), 4000)
+          : await probeWithTimeout(signal => api<Session>('/session', 'GET', undefined, signal, 1500), 1500)
+        if (!isBundledAndroidApp()) saveHostOrigin(location.origin)
         const previous = await savedSession().catch(() => null)
         if (previous && previous.id !== signed.id) await clearPrivateStorage().catch(() => {})
         await writeMeta('session', signed).catch(() => {})
@@ -114,13 +270,17 @@ function App() {
       } catch (error) {
         if (!live) return
         if (error instanceof ApiError) {
-          if (error.status === 401 && (retry > 0 || await readMeta<Session>('session').catch(() => undefined))) unauthorized()
+          if (error.status === 401 && (retry > 0 || cached || await readMeta<Session>('session').catch(() => undefined))) unauthorized()
           else if (error.status !== 401) setNotice(error.message)
         } else {
-          const offline = await savedSession().catch(() => null)
+          const offline = cached ?? await savedSession().catch(() => null)
           if (live) {
             setSession(offline)
-            if (!offline) setNotice('The laptop is currently unavailable.')
+            if (!offline) {
+              setNotice(isBundledAndroidApp() && !savedHostOrigin()
+                ? 'Scan the QR code on your laptop to connect.'
+                : 'Host laptop is offline. Start Local Connect on your laptop to connect.')
+            }
           }
         }
       } finally { if (live) setLoading(false) }
@@ -129,14 +289,16 @@ function App() {
     return () => {live = false}
   }, [retry, tokens, unauthorized])
 
-  if (loading) return <div className="boot"><ArrowDownUp size={29}/><strong>Local Transfer</strong><LoaderCircle className="spin" size={17}/></div>
+  if (loading) return <div className="boot"><ArrowDownUp size={29}/><strong>Local Connect</strong><LoaderCircle className="spin" size={17}/></div>
   if (session) return <SignedIn key={session.id} session={session} initialPage={initialPage} onUnauthorized={unauthorized}/>
   return <Frame page="connection" setPage={() => {}} session={null} connected={false}>
-    <Connection session={null} connected={false} notice={notice} retry={() => setRetry(value => value + 1)}/>
+    <Suspense fallback={null}>
+      <Connection session={null} connected={false} notice={notice} retry={() => setRetry(value => value + 1)}/>
+    </Suspense>
   </Frame>
 }
 
-createRoot(document.getElementById('root')!).render(<App/>)
+createRoot(document.getElementById('root')!).render(<MotionConfig reducedMotion="user"><App/></MotionConfig>)
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {void navigator.serviceWorker.register('/sw.js').catch(() => {})})
 }
