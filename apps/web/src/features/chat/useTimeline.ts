@@ -306,7 +306,8 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
         setConnected(false)
         if (socket && socket.readyState === WebSocket.OPEN) socket.close()
         syncBackoff = Math.min(8000, syncBackoff * 2)
-        nextSyncAt = Date.now() + syncBackoff
+        const syncJitter = Math.round(syncBackoff * (0.8 + Math.random() * 0.4))
+        nextSyncAt = Date.now() + syncJitter
         if (!(error instanceof ApiError)) native?.discoverHost?.(wsOrigin().replace(/^wss:/, 'https:'))
         if (error instanceof ApiError && error.status === 401) onUnauthorized()
         else if (initial) {
@@ -349,16 +350,22 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
         socket.onclose = () => {
           if (!alive) return
           void refresh()
-          reconnectAfter = Date.now() + wsBackoff
+          const wsJitter = Math.round(wsBackoff * (0.8 + Math.random() * 0.4))
+          reconnectAfter = Date.now() + wsJitter
           window.clearTimeout(retryTimer)
-          retryTimer = window.setTimeout(connect, wsBackoff)
+          retryTimer = window.setTimeout(connect, wsJitter)
           wsBackoff = Math.min(15000, wsBackoff * 2)
         }
       }
       void refresh()
     }
     refreshRef.current = () => { nextSyncAt = 0; connect() }
-    const offline = () => { isOnline = false; setConnected(false); socket?.close() }
+    const offline = () => {
+      isOnline = false
+      setConnected(false)
+      socket?.close()
+      native?.raceRoute?.()
+    }
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         nextSyncAt = 0
@@ -386,9 +393,16 @@ export function useTimeline(session: Session, mobile: boolean, onUnauthorized: (
         return
       }
       const nextWs = wsOrigin()
-      if (socket && socketOrigin && socketOrigin !== nextWs) {
-        try { socket.close() } catch {}
+      const originChanged = !!(socket && socketOrigin && socketOrigin !== nextWs)
+      if (originChanged) {
+        const prevSocket = socket
         socket = undefined
+        if (prevSocket) {
+          // Detach close handler so switching LAN <-> Remote never flashes offline or triggers backoff.
+          prevSocket.onclose = null
+          prevSocket.onerror = null
+          try { prevSocket.close() } catch {}
+        }
       }
       wsBackoff = 1000
       nextSyncAt = 0

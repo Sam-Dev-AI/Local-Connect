@@ -8,6 +8,7 @@ from threading import Event
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
@@ -18,7 +19,7 @@ from ..infrastructure.certificates import host_certificate, trust_on_windows, wi
 from ..infrastructure.database import open_pool
 from ..infrastructure.discovery import start as start_discovery
 from ..infrastructure.security import ensure_host_identity
-from ..modules import android_update, chat, library, media, pairing, routes, sync, threads, transfers
+from ..modules import android_update, chat, library, media, media_stream, pairing, pc_control, routes, sync, threads, transfers
 
 
 def create_app():
@@ -43,6 +44,7 @@ def create_app():
                 try:
                     await run_in_threadpool(library.purge, app.state.pool, app.state.library)
                     await run_in_threadpool(transfers.cleanup, app.state.pool, app.state.library)
+                    await run_in_threadpool(media_stream.cleanup_expired_tickets, app.state.pool)
                 except Exception:
                     import logging
                     logging.getLogger(__name__).exception("Trash cleanup failed")
@@ -82,6 +84,7 @@ def create_app():
             await run_in_threadpool(app.state.pool.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.state.runtime = Path(os.environ["LT_RUNTIME"])
     app.state.library = Path(os.environ["LT_LIBRARY"])
     app.state.public_origin = os.environ["LT_ORIGIN"].rstrip("/")
@@ -106,7 +109,7 @@ def create_app():
             preflight.headers["Access-Control-Allow-Credentials"] = "true"
             preflight.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
             preflight.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Range"
-            preflight.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length"
+            preflight.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length, ETag"
             return preflight
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             has_bearer = bool(pairing.extract_bearer(request))
@@ -119,7 +122,7 @@ def create_app():
         if origin == android_origin:
             response.headers["Access-Control-Allow-Origin"] = android_origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
-            response.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length"
+            response.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length, ETag"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
@@ -129,7 +132,7 @@ def create_app():
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    for module in (pairing, routes, threads, chat, library, media, sync, android_update, transfers):
+    for module in (pairing, routes, threads, chat, library, media, sync, android_update, transfers, pc_control, media_stream):
         app.include_router(module.router)
 
     @app.get("/health")

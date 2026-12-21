@@ -120,22 +120,31 @@ type AndroidHostBridge = {
   shareText?: (text: string) => void
 }
 
+type GalleryJob = {resolve: (status: 'saved' | 'already_saved') => void; reject: (err: Error) => void}
+
 type GalleryWindow = Window & {
   LocalTransferHost?: AndroidHostBridge
   __ltGalleryCallback?: (reqId: string, status: string, error: string) => void
+  __ltGalleryPending?: Map<string, GalleryJob>
 }
 
-const pendingGallery = new Map<string, {resolve: (status: 'saved' | 'already_saved') => void; reject: (err: Error) => void}>()
-
-if (typeof window !== 'undefined') {
-  ;(window as GalleryWindow).__ltGalleryCallback = (reqId, status, error) => {
-    const job = pendingGallery.get(reqId)
-    if (!job) return
-    pendingGallery.delete(reqId)
-    if (status === 'saved' || status === 'already_saved') job.resolve(status)
-    else job.reject(new Error(error || 'Could not save to gallery.'))
+export function getSharedGalleryPending(): Map<string, GalleryJob> {
+  const w = window as GalleryWindow
+  if (!w.__ltGalleryPending) w.__ltGalleryPending = new Map()
+  if (!w.__ltGalleryCallback) {
+    w.__ltGalleryCallback = (reqId, status, error) => {
+      const pending = w.__ltGalleryPending
+      const job = pending?.get(reqId)
+      if (!job) return
+      pending!.delete(reqId)
+      if (status === 'saved' || status === 'already_saved') job.resolve(status)
+      else job.reject(new Error(error || 'Transfer failed.'))
+    }
   }
+  return w.__ltGalleryPending
 }
+
+const pendingGallery = typeof window !== 'undefined' ? getSharedGalleryPending() : new Map<string, GalleryJob>()
 
 async function fileToBase64(file: File): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer())

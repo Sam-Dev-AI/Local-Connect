@@ -16,8 +16,10 @@ export {
   parsePairingInput,
   activeRoute,
   routeRttMs,
+  getConnectionMode,
   nativeBridge,
   type RouteKind,
+  type ConnectionMode,
   type ParsedPairing,
   type NativeBridge,
 } from './src/fastConnect'

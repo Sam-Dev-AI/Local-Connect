@@ -1,3 +1,4 @@
+import base64
 import ctypes
 import hashlib
 import hmac
@@ -26,6 +27,51 @@ def verify_hmac(secret: bytes, payload: str, candidate_hex: str) -> bool:
         return False
     expected = hmac_proof(secret, payload)
     return hmac.compare_digest(expected, candidate_hex.lower())
+
+
+def validate_pin_format(pin: str) -> str:
+    if not isinstance(pin, str):
+        raise ValueError("PIN must be a string")
+    cleaned = pin.strip()
+    if len(cleaned) < 4 or len(cleaned) > 16:
+        raise ValueError("PIN must be between 4 and 16 characters")
+    for ch in cleaned:
+        if ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
+            raise ValueError("PIN cannot contain spaces or control characters")
+    return cleaned
+
+
+def hash_pin(pin: str) -> str:
+    cleaned = validate_pin_format(pin)
+    n, r, p = 16384, 8, 1
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(cleaned.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    salt_b64 = base64.b64encode(salt).decode("ascii")
+    dk_b64 = base64.b64encode(dk).decode("ascii")
+    return f"scrypt${n}${r}${p}${salt_b64}${dk_b64}"
+
+
+def verify_pin(pin: str, stored: str | None) -> bool:
+    if not stored or not isinstance(pin, str):
+        return False
+    try:
+        cleaned = validate_pin_format(pin)
+        parts = stored.split("$")
+        if len(parts) != 6 or parts[0] != "scrypt":
+            return False
+        n = int(parts[1])
+        r = int(parts[2])
+        p = int(parts[3])
+        if n < 1024 or n > 1048576 or (n & (n - 1)) != 0 or r < 1 or r > 32 or p < 1 or p > 16:
+            return False
+        salt = base64.b64decode(parts[4].encode("ascii"), validate=True)
+        expected = base64.b64decode(parts[5].encode("ascii"), validate=True)
+        if not salt or not expected or len(expected) > 128:
+            return False
+        derived = hashlib.scrypt(cleaned.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected))
+        return hmac.compare_digest(derived, expected)
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 
 def _dpapi_call(data: bytes, decrypt: bool) -> bytes:

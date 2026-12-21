@@ -104,14 +104,38 @@ def _maybe_touch_session(pool, token_hash: bytes, connection_or_request) -> None
         pass
 
 
-def session(connection_or_request, pool=None, bearer_override: str | None = None):
-    pool = pool or connection_or_request.app.state.pool
+def extract_token_hash(connection_or_request, bearer_override: str | None = None) -> bytes | None:
     token = bearer_override if bearer_override is not None else extract_bearer(connection_or_request)
     if not token:
-        token = connection_or_request.cookies.get(COOKIE, "")
+        cookies = getattr(connection_or_request, "cookies", None) or {}
+        token = cookies.get(COOKIE, "")
     if not token or len(token) > 100:
         return None
-    token_hash = digest(token)
+    return digest(token)
+
+
+def session_details(connection_or_request, pool=None, bearer_override: str | None = None):
+    pool = pool or connection_or_request.app.state.pool
+    token_hash = extract_token_hash(connection_or_request, bearer_override=bearer_override)
+    if not token_hash:
+        return None
+    with pool.connection() as db:
+        identity = db.execute("""
+            SELECT d.id, d.name, d.is_owner, d.pc_control_pin_hash,
+                   s.expires_at, s.auth_kind, s.token_hash, s.pc_pin_unlocked_until
+            FROM sessions s JOIN devices d ON d.id = s.device_id
+            WHERE s.token_hash = %s AND s.expires_at > now() AND d.revoked_at IS NULL
+        """, (token_hash,)).fetchone()
+    if identity:
+        _maybe_touch_session(pool, token_hash, connection_or_request)
+    return identity
+
+
+def session(connection_or_request, pool=None, bearer_override: str | None = None):
+    pool = pool or connection_or_request.app.state.pool
+    token_hash = extract_token_hash(connection_or_request, bearer_override=bearer_override)
+    if not token_hash:
+        return None
     with pool.connection() as db:
         identity = db.execute("""
             SELECT d.id, d.name, d.is_owner, s.expires_at, s.auth_kind
@@ -304,6 +328,11 @@ def revoke(device_id: UUID, request: Request):
     require_owner(request)
     with request.app.state.pool.connection() as db:
         db.execute("UPDATE devices SET revoked_at = now() WHERE id = %s AND NOT is_owner", (device_id,))
+        db.execute(
+            "UPDATE pc_control_sessions SET ended_at = now() WHERE device_id = %s AND ended_at IS NULL",
+            (device_id,),
+        )
+        db.execute("DELETE FROM pc_stream_tickets WHERE device_id = %s", (device_id,))
         deleted = db.execute(
             "DELETE FROM sessions WHERE device_id = %s AND %s <> %s RETURNING token_hash",
             (device_id, device_id, OWNER_ID),

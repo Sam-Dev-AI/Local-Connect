@@ -1,7 +1,7 @@
 import {Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type PointerEvent} from 'react'
 import {useVirtualizer} from '@tanstack/react-virtual'
 import {AnimatePresence, motion} from 'framer-motion'
-import {ArrowDown, Bookmark, Check, CheckCheck, CheckSquare, ChevronDown, Clipboard, Clock, Copy, ExternalLink, FileUp, FolderOpen, HardDriveDownload, Image as ImageIcon, Images, Layers, LoaderCircle, MessageSquare, Paperclip, Pencil, Play, RotateCcw, Save, Send, Share2, Trash2, X} from 'lucide-react'
+import {ArrowDown, Bookmark, Check, CheckCheck, CheckSquare, ChevronDown, Clipboard, Clock, Copy, ExternalLink, FileUp, FolderOpen, HardDriveDownload, Image as ImageIcon, Images, LoaderCircle, MessageSquare, Paperclip, Pencil, Play, RotateCcw, Save, Send, Share2, Trash2, X} from 'lucide-react'
 import {isBundledAndroidApp} from '../../../../android'
 import {api, fileUrl, messageOrder, sizeLabel, TEMP_THREAD_ID, type Attachment, type Message, type Session, type TransferProgress} from '../../shared/api'
 import {removeCached} from '../../shared/storage'
@@ -19,9 +19,8 @@ const FileViewer = lazy(() => import('../transfers/FileViewer').then(m => ({defa
 
 type Row =
   | {key: string; date: string; type: 'date'}
-  | {key: string; date: string; type: 'message'; message: Message; batch?: Message[]; pending?: boolean; failed?: boolean}
+  | {key: string; date: string; type: 'message'; message: Message; batch?: Message[]; pendingJobs?: Job[]; createdAt?: string; pending?: boolean; failed?: boolean}
   | {key: string; date: string; type: 'pending-file'; job: Job; createdAt: string}
-  | {key: string; date: string; type: 'pending-batch'; jobs: Job[]; createdAt: string}
 
 type Props = {timeline: ReturnType<typeof useTimeline>; session: Session; mobile: boolean; timezone: string; active: boolean;
   notify: (message: string) => void; focus: string | null; onFocused: () => void;
@@ -169,54 +168,6 @@ const PendingFileCard = memo(function PendingFileCard({job, createdAt, time, con
             </span>
           </span>
         </div>
-      </div>
-    </article>
-  </div>
-})
-
-const PendingBatchCard = memo(function PendingBatchCard({jobs, createdAt, time, connected, onAction}: {
-  jobs: Job[]; createdAt: string; time: string; connected: boolean
-  onAction: (job: Job, kind: 'retry' | 'cancel') => void
-}) {
-  const [expanded, setExpanded] = useState(false)
-  const totalSize = jobs.reduce((sum, j) => sum + j.size, 0)
-  const allPhotos = jobs.every(j => jobKind(j) === 'photo')
-  const anyError = jobs.some(j => j.state === 'attention')
-  const anySending = jobs.some(j => j.state === 'sending')
-
-  return <div className="message-line own pending-msg">
-    <article className="bubble batch-card pending-batch-card">
-      <button className="batch-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
-        <Layers size={18}/>
-        <span>
-          <strong>{jobs.length} {allPhotos ? (jobs.length === 1 ? 'photo' : 'photos') : (jobs.length === 1 ? 'file' : 'files')}</strong>
-          <small>{sizeLabel(totalSize)} · {anyError ? 'Needs retry' : anySending ? 'Sending…' : connected ? 'Queued' : 'Waiting for PC'}</small>
-        </span>
-        <ChevronDown size={16}/>
-      </button>
-      {expanded && <ul>
-        {jobs.map(job => (
-          <li key={job.id} className="pending-batch-row">
-            <span title={job.name}>{job.name}</span>
-            <small>{job.state === 'attention' ? 'Failed' : job.state === 'sending' ? 'Sending…' : 'Waiting'}</small>
-            {job.state === 'attention' && <button type="button" className="icon-button" aria-label={'Retry ' + job.name} onClick={() => onAction(job, 'retry')}><RotateCcw size={13}/></button>}
-          </li>
-        ))}
-      </ul>}
-      <div className="batch-footer">
-        {anyError ? (
-          <button type="button" className="button secondary" onClick={() => {
-            for (const job of jobs) if (job.state === 'attention') onAction(job, 'retry')
-          }}>
-            <RotateCcw size={13}/> Retry failed
-          </button>
-        ) : <span/>}
-        <span className="message-meta">
-          <time dateTime={createdAt}>{time}</time>
-          <span className="status-tick-wrap">
-            <Clock size={13} className={'pending-mark' + (anyError ? ' error' : '')} aria-label={anyError ? 'Could not send' : 'Waiting to send'}/>
-          </span>
-        </span>
       </div>
     </article>
   </div>
@@ -711,9 +662,21 @@ export function Chat(props: Props) {
     const next: Row[] = []
     let previous = ''
     const groups = new Map<string, Message[]>()
+    const pendingByBatch = new Map<string, Job[]>()
+    const batchRowKeys = new Set<string>()
     const today = formatting.day.format(new Date())
     const seenIds = new Set(timeline.messages.map(m => m.id))
     const activeThread = timeline.activeThreadId
+
+    // Pre-group pending outgoing jobs by batch so partial uploads stay in ONE bubble with zero split or blink!
+    const pendingJobs = queue.jobs.filter(job => !seenIds.has(job.id) && (job.thread_id || TEMP_THREAD_ID) === activeThread)
+    for (const job of pendingJobs) {
+      if (job.batch) {
+        const list = pendingByBatch.get(job.batch)
+        if (list) list.push(job)
+        else pendingByBatch.set(job.batch, [job])
+      }
+    }
 
     const combined: {message: Message; pending?: boolean; failed?: boolean}[] = timeline.messages.map(message => ({message}))
     for (const item of outbox) {
@@ -744,25 +707,58 @@ export function Chat(props: Props) {
       const display = date === today ? 'Today' : date
       if (date !== previous) next.push({key: 'day-' + date, date: display, type: 'date'})
       previous = date
-      const batch = message.batch_id ? [message] : undefined
-      if (batch && message.batch_id) groups.set(message.batch_id, batch)
-      next.push({key: message.id, date: display, type: 'message', message, batch, pending: entry.pending, failed: entry.failed})
+      if (message.batch_id) {
+        const batch = [message]
+        groups.set(message.batch_id, batch)
+        batchRowKeys.add(message.batch_id)
+        const pendingForBatch = pendingByBatch.get(message.batch_id) ?? []
+        next.push({
+          key: 'batch-' + message.batch_id,
+          date: display,
+          type: 'message',
+          message,
+          batch,
+          pendingJobs: pendingForBatch,
+          createdAt: message.created_at,
+          pending: entry.pending,
+          failed: entry.failed,
+        })
+      } else {
+        next.push({key: message.id, date: display, type: 'message', message, pending: entry.pending, failed: entry.failed})
+      }
     }
 
-    // Merge outgoing file jobs directly into the chat timeline (WhatsApp-style, clock -> single tick -> double tick).
-    const pendingJobs = queue.jobs.filter(job => !seenIds.has(job.id) && (job.thread_id || TEMP_THREAD_ID) === activeThread)
-    const pendingBatches = new Map<string, Job[]>()
+    // Remaining pending jobs (single files + batches where zero files have finished yet).
+    const emittedPendingBatches = new Set<string>()
     for (const job of pendingJobs) {
       const createdAt = new Date(job.created || Date.now()).toISOString()
       const date = formatting.day.format(new Date(createdAt))
       const display = date === today ? 'Today' : date
       if (job.batch) {
-        const existing = pendingBatches.get(job.batch)
-        if (existing) { existing.push(job); continue }
-        const list = [job]
-        pendingBatches.set(job.batch, list)
+        if (batchRowKeys.has(job.batch) || emittedPendingBatches.has(job.batch)) continue
+        emittedPendingBatches.add(job.batch)
+        const jobsForBatch = pendingByBatch.get(job.batch) ?? [job]
         if (date !== previous) { next.push({key: 'day-' + date, date: display, type: 'date'}); previous = date }
-        next.push({key: 'pending-batch-' + job.batch, date: display, type: 'pending-batch', jobs: list, createdAt})
+        const synthMessage: Message = {
+          id: job.id,
+          body: '',
+          device_id: session.id,
+          device_name: session.name,
+          created_at: createdAt,
+          deleted_at: null,
+          attachment: null,
+          batch_id: job.batch,
+          thread_id: activeThread,
+        }
+        next.push({
+          key: 'batch-' + job.batch,
+          date: display,
+          type: 'message',
+          message: synthMessage,
+          batch: [],
+          pendingJobs: jobsForBatch,
+          createdAt,
+        })
       } else {
         if (date !== previous) { next.push({key: 'day-' + date, date: display, type: 'date'}); previous = date }
         next.push({key: job.id, date: display, type: 'pending-file', job, createdAt})
@@ -775,7 +771,6 @@ export function Chat(props: Props) {
     const row = rows[index]
     if (!row) return 48
     if (row.type === 'date') return 40
-    if (row.type === 'pending-batch') return 108
     if (row.type === 'pending-file') {
       if (jobKind(row.job) === 'photo') {
         const dims = row.job.width && row.job.height ? {w: row.job.width, h: row.job.height} : readDims(row.job.id)
@@ -783,7 +778,14 @@ export function Chat(props: Props) {
       }
       return row.job.state === 'sending' ? 96 : 84
     }
-    if (row.batch) return 108
+    if (row.batch) {
+      const visualCount = row.batch.filter(m => m.attachment?.kind === 'photo' || m.attachment?.kind === 'video').length
+        + (row.pendingJobs ?? []).filter(j => { const k = jobKind(j); return k === 'photo' || k === 'video' }).length
+      if (visualCount === 1) return 284
+      if (visualCount === 2) return 250
+      if (visualCount >= 3) return 330
+      return 112
+    }
     const att = row.message.attachment
     if (!att) return 46
     if (att.kind === 'photo') {
@@ -1154,13 +1156,31 @@ export function Chat(props: Props) {
                     connected={timeline.connected} viewportW={viewport.w} viewportH={viewport.h}
                     onAction={handleQueueAction}/>
                 ) :
-                row.type === 'pending-batch' ? (
-                  <PendingBatchCard jobs={row.jobs} createdAt={row.createdAt}
-                    time={formatting.time.format(new Date(row.createdAt))}
-                    connected={timeline.connected} onAction={handleQueueAction}/>
-                ) :
-                row.batch ? <BatchCard members={row.batch} connected={timeline.connected} own={row.message.device_id === session.id}
-                  time={formatting.time.format(new Date(row.message.created_at))} onOpen={handleOpenFile} notify={props.notify}/> :
+                row.batch ? <BatchCard
+                  members={row.batch}
+                  pendingJobs={row.pendingJobs}
+                  connected={timeline.connected}
+                  own={row.message.device_id === session.id}
+                  time={formatting.time.format(new Date(row.createdAt || row.message.created_at))}
+                  createdAtIso={row.createdAt || row.message.created_at}
+                  selecting={selecting}
+                  isSelected={row.batch.length > 0 && row.batch.every(m => selected.has(m.id))}
+                  onOpen={handleOpenFile}
+                  onQueueAction={handleQueueAction}
+                  onSelectGroup={group => {
+                    setSelected(prev => {
+                      const next = new Set(prev)
+                      const allIn = group.every(m => next.has(m.id))
+                      for (const m of group) {
+                        if (allIn) next.delete(m.id)
+                        else next.add(m.id)
+                      }
+                      return next
+                    })
+                  }}
+                  onTrashGroup={group => setTrashTarget(group)}
+                  onMenuChange={handleMenuChange}
+                  notify={props.notify}/> :
                 <MessageCard message={row.message} sessionId={session.id} isOwner={session.is_owner}
                   mobile={props.mobile} connected={timeline.connected} loading={timeline.loading}
                   time={formatting.time.format(new Date(row.message.created_at))}

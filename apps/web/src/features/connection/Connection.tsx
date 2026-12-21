@@ -1,9 +1,18 @@
 import {useEffect, useState} from 'react'
-import {ArrowUpRight, Check, ChevronDown, Clock3, Copy, Download, Globe, Laptop, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, Wifi} from 'lucide-react'
+import {ArrowUpRight, Cable, Check, ChevronDown, Clock3, Copy, Download, Globe, Laptop, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, Wifi, Zap} from 'lucide-react'
 import QRCode from 'qrcode'
 import {api, sizeLabel, type Session} from '../../shared/api'
 import {useInstallPrompt} from '../../shared/useInstallPrompt'
-import {apiOrigin, isBundledAndroidApp, nativeBridge, parsePairingInput, savedHostOrigin, type RouteKind} from '../../../../android'
+import {
+  apiOrigin,
+  getConnectionMode,
+  isBundledAndroidApp,
+  nativeBridge,
+  parsePairingInput,
+  savedHostOrigin,
+  type ConnectionMode,
+  type RouteKind,
+} from '../../../../android'
 import {ConfirmDialog} from '../../shared/ConfirmDialog'
 import {WindowsSettings} from './WindowsSettings'
 import {SpeedTest} from './SpeedTest'
@@ -35,6 +44,13 @@ type RemoteStatus = {
 }
 type Props = {session: Session | null; connected: boolean; route?: RouteKind; rttMs?: number | null; notice: string; retry: () => void; onChat?: () => void}
 
+const MODE_OPTIONS: {id: ConnectionMode; label: string; hint: string; icon: typeof Zap}[] = [
+  {id: 'auto', label: 'Auto', hint: 'Fastest route', icon: Zap},
+  {id: 'local', label: 'Local', hint: 'Same Wi-Fi', icon: Wifi},
+  {id: 'global', label: 'Global', hint: 'Internet / 4G', icon: Globe},
+  {id: 'lan', label: 'LAN', hint: 'USB / Hotspot', icon: Cable},
+]
+
 export function Connection({session, connected, route, rttMs, notice, retry, onChat}: Props) {
   const [defaultPhone, setDefaultPhone] = useState<string | null>(null)
   const [devices, setDevices] = useState<Device[]>([])
@@ -51,12 +67,52 @@ export function Connection({session, connected, route, rttMs, notice, retry, onC
   const [trustNotice, setTrustNotice] = useState('')
   const [scannerOpen, setScannerOpen] = useState(false)
   const [manualHost, setManualHost] = useState(() => savedHostOrigin() ?? '')
+  const [connMode, setConnMode] = useState<ConnectionMode>(() => getConnectionMode())
+  const [directLanInput, setDirectLanInput] = useState(() => nativeBridge()?.directLanOrigin?.() ?? '')
+  const [detectingLan, setDetectingLan] = useState(false)
   const [revokeTarget, setRevokeTarget] = useState<Device>()
   const androidApp = isBundledAndroidApp()
   const owner = !!session?.is_owner
   const windowsGuest = !session && !androidApp && /Windows/i.test(navigator.userAgent)
   const pairedDevices = devices.filter(device => !device.revoked_at)
   const {canInstall, promptInstall} = useInstallPrompt()
+
+  useEffect(() => {
+    const onDetected = (event: Event) => {
+      const found = (event as CustomEvent<string>).detail || ''
+      setDetectingLan(false)
+      if (found) {
+        setDirectLanInput(found)
+        setConnMode('lan')
+        setStatus(`Found host at ${found}`)
+      } else {
+        setStatus('No host detected on USB/Hotspot. Enter the laptop IP manually.')
+      }
+    }
+    window.addEventListener('lt:lan-detected', onDetected)
+    return () => window.removeEventListener('lt:lan-detected', onDetected)
+  }, [])
+
+  function selectConnectionMode(next: ConnectionMode) {
+    setConnMode(next)
+    setStatus('')
+    nativeBridge()?.setConnectionMode?.(next)
+  }
+
+  function saveDirectLan(event: React.FormEvent) {
+    event.preventDefault()
+    const raw = directLanInput.trim()
+    if (!raw) return
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}${raw.includes(':') ? '' : ':8443'}`
+    const ok = nativeBridge()?.setDirectLanOrigin?.(normalized)
+    if (ok) {
+      setDirectLanInput(normalized)
+      setConnMode('lan')
+      setStatus(`Connecting to ${normalized}…`)
+    } else {
+      setStatus('Enter a valid private HTTPS address (e.g. https://192.168.42.129:8443).')
+    }
+  }
 
   function handlePairInput(raw: string) {
     const parsed = parsePairingInput(raw)
@@ -187,212 +243,325 @@ export function Connection({session, connected, route, rttMs, notice, retry, onC
 
   const windowsTrust = host?.windows_trust
   const canTrustWindows = owner && connected && (windowsTrust === 'required' || windowsTrust === 'trusted')
+  const activeRouteLabel = connected
+    ? (route === 'remote' ? 'Global' : 'Local')
+    : 'Offline'
+  const routeDetail = connected && rttMs !== null && rttMs !== undefined ? `${activeRouteLabel} · ${rttMs} ms` : activeRouteLabel
 
   return <div className="connection-page">
-    <div className="page-content">
-      <header className="page-intro">
-        <div className="section-kicker"><Wifi size={15}/> Local network</div>
-        <h1>{owner ? 'Connect your devices' : connected ? 'You’re connected' : windowsGuest ? 'Open Local Transfer' : 'Connect to your laptop'}</h1>
-        <p className="section-description">{owner ? 'Pair your Android phone to send files and messages over the same Wi-Fi.' :
-          session ? 'Your phone reconnects automatically when your laptop is hosting on the same network.' :
-            windowsGuest ? 'Use the Windows launcher to sign in as the host.' : 'Open Local Transfer on your laptop, then scan its pairing code with your phone’s camera.'}</p>
+    <div className="page-content conn-shell">
+      <header className="conn-header">
+        <div>
+          <h1>Connection</h1>
+          {owner && (
+            <p className="conn-subtitle">
+              {qr?.hasRemote || host?.remote_origin ? 'Local Wi-Fi and Global (Tailscale) active' : 'Pair Android devices over Wi-Fi, USB tethering, or Global'}
+            </p>
+          )}
+        </div>
+        {!owner && session && (
+          <div className="conn-status-bar">
+            <span className={'route-pill ' + (connected ? (route === 'remote' ? 'remote' : 'lan') : 'offline')}>
+              <span className="host-status-dot" aria-hidden="true"/>
+              <span>{routeDetail}</span>
+            </span>
+            {androidApp && (
+              <button
+                type="button"
+                className="icon-button conn-refresh-btn"
+                title="Recheck route"
+                aria-label="Recheck route"
+                onClick={() => nativeBridge()?.raceRoute?.()}
+              >
+                <RefreshCw size={15}/>
+              </button>
+            )}
+          </div>
+        )}
       </header>
-      <div className={'connection-grid' + (owner ? ' owner-grid' : ' guest-grid')}>
-        {owner ? <>
-          <section className="panel qr-panel">
-            <div className="panel-heading">
-              <span className="section-icon"><QrCode size={20}/></span>
-              <div><h2>Pair an Android phone</h2><p>{qr?.hasRemote || host?.remote_origin ? 'Pairs both Local Wi-Fi & Anywhere (Tailscale) permanently.' : 'Scan with your camera or the Local Connect Android app.'}</p></div>
-            </div>
-            <div className="qr-stage">
-              <div className="qr-frame">
-                {qr && seconds > 0 ? <img src={qr.src} alt="Scan this QR code to pair your Android phone"/> :
-                  busy || (connected && !host && !status) ? <LoaderCircle className="spin" size={28} aria-label="Loading QR code"/> : <QrCode size={48}/>}
-              </div>
-            </div>
-            <div className="qr-footer">
-              <span className="qr-time"><Clock3 size={15}/>{seconds ? `Expires in ${countdown}` : busy ? 'Generating code…' : host?.pairing_available === false ? 'Wi-Fi or Ethernet required' : connected ? 'No active code' : 'Host offline'}</span>
-              <button className="button secondary" onClick={() => void newCode()} disabled={busy || !connected || !host?.pairing_available}><RefreshCw size={15}/> New QR code</button>
-            </div>
-          </section>
-          <div className="connection-details">
-            <section className="panel host-panel">
-              <div className="panel-heading"><span className="section-icon"><Laptop size={20}/></span><div><h2>Host laptop</h2><p>Windows · HTTPS</p></div></div>
-              <div className="host-address">
-                <span>Server address</span>
-                <div className="address-box"><code>{host?.origin ?? location.origin}</code>
-                  <button className="icon-button" title={copied ? 'Address copied' : 'Copy server address'} onClick={() => void copyAddress()}>{copied ? <Check size={16}/> : <Copy size={16}/>}</button>
-                </div>
-              </div>
-              <div className="host-row"><span>Library space available</span><strong>{host ? sizeLabel(host.free_bytes) : '—'}</strong></div>
-            </section>
-            <section className="panel remote-panel">
+
+      {owner ? (
+        <div className="conn-owner-layout">
+          <div className="connection-grid owner-grid">
+            <section className="panel conn-card qr-panel">
               <div className="panel-heading">
-                <span className="section-icon"><Globe size={20}/></span>
+                <span className="section-icon"><QrCode size={18}/></span>
                 <div>
-                  <h2>Remote Access (Tailscale)</h2>
-                  <p>Private permanent access over 4G/5G with zero public exposure.</p>
+                  <h2>Pair Android device</h2>
+                  <p>{qr?.hasRemote || host?.remote_origin ? 'Includes Wi-Fi & Global route' : 'Scan with phone camera or Local Connect'}</p>
                 </div>
               </div>
-              {(() => {
-                const statusLabel = !remote ? 'Checking…'
-                  : remote.serve_active ? 'Connected (Background)'
-                  : remote.needs_https_certs ? 'HTTPS setup needed'
-                  : !remote.installed ? 'Not installed'
-                  : !remote.running || remote.needs_login ? 'Sign in required'
-                  : 'Ready to enable'
-                const pillClass = remote?.serve_active ? 'online'
-                  : (remote?.needs_https_certs || remote?.needs_login) ? 'pending'
-                  : 'offline'
-                const activeUrl = remote?.active_remote_origin ?? host?.remote_origin
-                return <>
-                  <div className="host-row">
-                    <span>Status</span>
-                    <span className={'remote-status-pill ' + pillClass}>{statusLabel}</span>
-                  </div>
-                  {activeUrl && (
-                    <div className="host-address">
-                      <span>Permanent remote address</span>
-                      <div className="address-box">
+              <div className="qr-stage">
+                <div className="qr-frame">
+                  {qr && seconds > 0 ? <img src={qr.src} alt="Scan this QR code to pair your Android phone"/> :
+                    busy || (connected && !host && !status) ? <LoaderCircle className="spin" size={28} aria-label="Loading QR code"/> : <QrCode size={48}/>}
+                </div>
+              </div>
+              <div className="qr-footer">
+                <span className="qr-time"><Clock3 size={14}/>{seconds ? `Expires ${countdown}` : busy ? 'Generating…' : host?.pairing_available === false ? 'Network required' : connected ? 'No active code' : 'Host offline'}</span>
+                <button className="button secondary conn-btn" onClick={() => void newCode()} disabled={busy || !connected || !host?.pairing_available}><RefreshCw size={14}/> New QR</button>
+              </div>
+            </section>
+
+            <div className="connection-details">
+              <section className="panel conn-card">
+                <div className="panel-heading">
+                  <span className="section-icon"><Laptop size={18}/></span>
+                  <div><h2>Local / LAN</h2><p>Wi-Fi, Ethernet, or USB tether</p></div>
+                </div>
+                <div className="conn-addr-row">
+                  <code>{host?.origin ?? location.origin}</code>
+                  <button className="icon-button" title={copied ? 'Copied' : 'Copy address'} aria-label="Copy local address" onClick={() => void copyAddress()}>{copied ? <Check size={15}/> : <Copy size={15}/>}</button>
+                </div>
+                <div className="host-row"><span>Storage free</span><strong>{host ? sizeLabel(host.free_bytes) : '—'}</strong></div>
+              </section>
+
+              <section className="panel conn-card">
+                <div className="panel-heading">
+                  <span className="section-icon"><Globe size={18}/></span>
+                  <div><h2>Global (Tailscale)</h2><p>4G / 5G private encrypted route</p></div>
+                  <span className={'remote-status-pill ' + (remote?.serve_active ? 'online' : (remote?.needs_https_certs || remote?.needs_login) ? 'pending' : 'offline')} style={{marginLeft: 'auto'}}>
+                    {!remote ? '…' : remote.serve_active ? 'Active' : remote.needs_https_certs ? 'Setup' : !remote.installed ? 'Missing' : !remote.running || remote.needs_login ? 'Sign in' : 'Ready'}
+                  </span>
+                </div>
+                {(() => {
+                  const activeUrl = remote?.active_remote_origin ?? host?.remote_origin
+                  return <>
+                    {activeUrl && (
+                      <div className="conn-addr-row">
                         <code>{activeUrl}</code>
-                        <button className="icon-button" title={remoteCopied ? 'Remote address copied' : 'Copy remote address'} onClick={() => void copyRemote()}>
-                          {remoteCopied ? <Check size={16}/> : <Copy size={16}/>}
+                        <button className="icon-button" title={remoteCopied ? 'Copied' : 'Copy global address'} aria-label="Copy global address" onClick={() => void copyRemote()}>
+                          {remoteCopied ? <Check size={15}/> : <Copy size={15}/>}
                         </button>
                       </div>
-                    </div>
-                  )}
-                  {remote?.needs_https_certs && (
-                    <p className="remote-hint">
-                      Enable HTTPS Certificates once in{' '}
-                      <a href={remote.admin_url || 'https://login.tailscale.com/admin/dns'} target="_blank" rel="noreferrer">Tailscale Admin DNS</a>, then click Enable.
-                    </p>
-                  )}
-                  {remote && !remote.installed && (
-                    <p className="remote-hint">Install Tailscale on Windows and Android, then sign into the same free account.</p>
-                  )}
-                  {remote && remote.installed && (!remote.running || remote.needs_login) && (
-                    <p className="remote-hint">Open Tailscale on Windows and sign in once to activate permanent anywhere access.</p>
-                  )}
-                  {remote && remote.installed && remote.running && (
-                    <div className="remote-actions">
-                      {remote.serve_active ? (
-                        <button className="button secondary" disabled={remoteBusy || !connected} onClick={() => void toggleRemote(false)}>
-                          {remoteBusy ? <LoaderCircle className="spin" size={15}/> : <Globe size={15}/>} Disable Remote Access
+                    )}
+                    {remote?.needs_https_certs && (
+                      <p className="remote-hint">Enable HTTPS in <a href={remote.admin_url || 'https://login.tailscale.com/admin/dns'} target="_blank" rel="noreferrer">Tailscale Admin DNS</a>, then click Enable.</p>
+                    )}
+                    {remote && !remote.installed && (
+                      <p className="remote-hint">Install Tailscale on Windows and Android using the same account.</p>
+                    )}
+                    {remote && remote.installed && (!remote.running || remote.needs_login) && (
+                      <p className="remote-hint">Open Tailscale on Windows and sign in once.</p>
+                    )}
+                    {remote && remote.installed && remote.running && (
+                      <div className="remote-actions">
+                        <button
+                          className={remote.serve_active ? 'button secondary conn-btn' : 'button primary conn-btn'}
+                          disabled={remoteBusy || !connected}
+                          onClick={() => void toggleRemote(!remote.serve_active)}
+                        >
+                          {remoteBusy ? <LoaderCircle className="spin" size={14}/> : <Globe size={14}/>}
+                          {remote.serve_active ? 'Disable' : 'Enable Global'}
                         </button>
-                      ) : (
-                        <button className="button primary" disabled={remoteBusy || !connected} onClick={() => void toggleRemote(true)}>
-                          {remoteBusy ? <LoaderCircle className="spin" size={15}/> : <Globe size={15}/>} Enable Remote Access
+                        <button className="button quiet conn-btn" disabled={remoteBusy || !connected} onClick={() => void load().catch(e => setStatus(e.message))}>
+                          <RefreshCw size={14}/> Refresh
                         </button>
-                      )}
-                      <button className="button quiet" disabled={remoteBusy || !connected} onClick={() => void load().catch(e => setStatus(e.message))}>
-                        <RefreshCw size={14}/> Refresh
-                      </button>
-                    </div>
-                  )}
-                </>
-              })()}
-            </section>
-            <section className="panel devices-panel">
-              <div className="panel-heading"><span className="section-icon"><Smartphone size={19}/></span><h2>Paired devices</h2><span className="device-count">{pairedDevices.length}</span></div>
-              {pairedDevices.length === 0 && <div className="devices-empty"><p>No phones paired yet.</p></div>}
-              {pairedDevices.length > 0 && <label className="transfer-destination default-phone-row"><span>Default phone</span><select value={defaultPhone ?? ''} onChange={event => {
-                void api<{default_phone: string}>('/transfers/preferences', 'PUT', {default_phone: event.target.value}).then(result => setDefaultPhone(result.default_phone)).catch(error => setStatus(error.message))
-              }}><option value="" disabled>Choose a phone</option>{pairedDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>}
-              {pairedDevices.map(device => <div className="device-row" key={device.id}>
-                <div><strong>{device.name}</strong><small>{new Date(device.paired_at).toLocaleDateString()}</small></div>
-                <button className="button quiet" onClick={() => setRevokeTarget(device)}>Revoke</button>
-              </div>)}
-            </section>
+                      </div>
+                    )}
+                  </>
+                })()}
+              </section>
+
+              <section className="panel conn-card devices-panel">
+                <div className="panel-heading">
+                  <span className="section-icon"><Smartphone size={18}/></span>
+                  <h2>Paired devices</h2>
+                  <span className="device-count">{pairedDevices.length}</span>
+                </div>
+                {pairedDevices.length === 0 && <div className="devices-empty"><p>No phones paired yet.</p></div>}
+                {pairedDevices.length > 0 && (
+                  <label className="transfer-destination default-phone-row">
+                    <span>Default phone</span>
+                    <select value={defaultPhone ?? ''} onChange={event => {
+                      void api<{default_phone: string}>('/transfers/preferences', 'PUT', {default_phone: event.target.value})
+                        .then(result => setDefaultPhone(result.default_phone))
+                        .catch(error => setStatus(error.message))
+                    }}>
+                      <option value="" disabled>Choose a phone</option>
+                      {pairedDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+                    </select>
+                  </label>
+                )}
+                {pairedDevices.map(device => (
+                  <div className="device-row" key={device.id}>
+                    <div><strong>{device.name}</strong><small>{new Date(device.paired_at).toLocaleDateString()}</small></div>
+                    <button className="button quiet conn-btn" onClick={() => setRevokeTarget(device)}>Revoke</button>
+                  </div>
+                ))}
+              </section>
+            </div>
           </div>
-          {host?.pairing_available === false && <p className="notice" role="status">The host is running on this laptop only. Connect it to Wi-Fi or Ethernet and restart Local Connect to pair a phone.</p>}
-        </> : <section className="panel guest-panel">
-          <div className="guest-symbol">{connected ? <ShieldCheck size={31}/> : <QrCode size={31}/>}</div>
-          <h2>{connected ? session?.name : session ? 'Laptop is offline' : windowsGuest ? 'Start on Windows' : 'Scan the code on your laptop'}</h2>
-          <p>{connected ? 'Paired until ' + new Date(session!.expires_at).toLocaleDateString() :
-            windowsGuest ? <>Run <strong>Start Local Transfer.cmd</strong> on this laptop to open the host session.</> :
-              'Keep both devices on the same Wi-Fi. Make sure the laptop is awake and Local Connect is running.'}</p>
-          <div className="host-address">
-            <span>Server address</span>
-            <div className="address-box"><code>{(androidApp ? apiOrigin() : location.origin) || 'Not paired yet'}</code>
+
+          {host?.pairing_available === false && (
+            <p className="notice" role="status">Connect this laptop to Wi-Fi, Ethernet, or USB tethering to pair a phone.</p>
+          )}
+
+          <div className="conn-lower-grid">
+            <WindowsSettings/>
+            <SpeedTest connected={connected} owner={owner}/>
+          </div>
+
+          <section className="panel conn-card pairing-help">
+            <div className="panel-heading">
+              <span className="section-icon"><ShieldCheck size={18}/></span>
+              <div><h2>Certificate trust</h2><p>One-time HTTPS trust for browsers and devices</p></div>
+            </div>
+            <div className="trust-options">
+              <div className="trust-option">
+                <h3><Laptop size={15}/> Windows</h3>
+                {windowsTrust === 'trusted' ? <p>Trusted by Windows.</p> :
+                  canTrustWindows ? <p>Confirm the prompt once to remove browser warnings.</p> :
+                    <p>Run <strong>Trust Local Transfer.cmd</strong> once on this laptop.</p>}
+                {canTrustWindows && (
+                  <button className="button secondary conn-btn" onClick={() => void trustWindows()} disabled={trustBusy}>
+                    {trustBusy ? <LoaderCircle className="spin" size={14}/> : <ShieldCheck size={14}/>}
+                    {trustBusy ? 'Waiting…' : windowsTrust === 'trusted' ? 'Verify trust' : 'Trust on Windows'}
+                  </button>
+                )}
+                {trustNotice && <p role="status">{trustNotice}</p>}
+              </div>
+              <div className="trust-option">
+                <h3><Smartphone size={15}/> Android</h3>
+                <p>Install once under Settings → Security → CA certificate.</p>
+                <a className="button secondary conn-btn" href="/api/certificate" download><Download size={14}/> Download certificate</a>
+              </div>
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="conn-mobile-layout">
+          {androidApp && session && (
+            <section className="panel conn-card conn-mode-card" aria-label="Connection mode">
+              <div className="conn-card-title">
+                <span>Connection mode</span>
+                <small>{connMode === 'auto' ? 'Switches automatically' : `Locked to ${connMode.toUpperCase()}`}</small>
+              </div>
+              <div className="conn-mode-grid" role="radiogroup" aria-label="Choose connection mode">
+                {MODE_OPTIONS.map(option => {
+                  const Icon = option.icon
+                  const active = connMode === option.id
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={'conn-mode-tile' + (active ? ' active' : '')}
+                      onClick={() => selectConnectionMode(option.id)}
+                    >
+                      <span className="conn-mode-icon"><Icon size={16}/></span>
+                      <span className="conn-mode-text">
+                        <strong>{option.label}</strong>
+                        <small>{option.hint}</small>
+                      </span>
+                      {active && <span className="conn-mode-check" aria-hidden="true"><Check size={13}/></span>}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {connMode === 'lan' && (
+                <form className="conn-lan-box" onSubmit={saveDirectLan}>
+                  <input
+                    value={directLanInput}
+                    placeholder="https://192.168.42.129:8443"
+                    aria-label="USB tethering or hotspot host address"
+                    onChange={event => setDirectLanInput(event.target.value)}
+                  />
+                  <div className="conn-lan-actions">
+                    <button
+                      type="button"
+                      className="button secondary conn-btn"
+                      disabled={detectingLan}
+                      onClick={() => {
+                        setDetectingLan(true)
+                        setStatus('Scanning USB / Hotspot / LAN…')
+                        nativeBridge()?.detectLanHost?.()
+                      }}
+                    >
+                      {detectingLan ? <LoaderCircle className="spin" size={14}/> : <RefreshCw size={14}/>} Detect
+                    </button>
+                    <button type="submit" className="button primary conn-btn">Connect</button>
+                  </div>
+                </form>
+              )}
+            </section>
+          )}
+
+          <section className="panel conn-card conn-mobile-host">
+            <div className="conn-host-top">
+              <span className="conn-host-icon">{connected ? <ShieldCheck size={19}/> : <QrCode size={19}/>}</span>
+              <div className="conn-host-info">
+                <strong>{connected ? session?.name : session ? 'Laptop offline' : windowsGuest ? 'Start on Windows' : 'Not paired'}</strong>
+                <small>{connected ? `Paired until ${new Date(session!.expires_at).toLocaleDateString()}` :
+                  windowsGuest ? 'Run Start Local Transfer.cmd on Windows' :
+                    'Scan the pairing QR code on your laptop'}</small>
+              </div>
+            </div>
+
+            <div className="conn-addr-row">
+              <code>{(androidApp ? apiOrigin() : location.origin) || 'No host configured'}</code>
               {(!androidApp || apiOrigin()) && (
-                <button className="icon-button" title={copied ? 'Address copied' : 'Copy server address'} onClick={() => void copyAddress()}>{copied ? <Check size={16}/> : <Copy size={16}/>}</button>
+                <button className="icon-button" title={copied ? 'Copied' : 'Copy address'} aria-label="Copy address" onClick={() => void copyAddress()}>{copied ? <Check size={15}/> : <Copy size={15}/>}</button>
               )}
             </div>
-          </div>
-          <div className="guest-actions">
+
+            <div className="conn-mobile-actions">
+              {androidApp && (
+                <button className="button primary conn-btn" type="button" onClick={() => setScannerOpen(true)}>
+                  <QrCode size={15}/> Scan QR
+                </button>
+              )}
+              {canInstall && !windowsGuest && !androidApp && (
+                <button className="button primary conn-btn" onClick={() => void promptInstall()}>
+                  <Download size={15}/> Install app
+                </button>
+              )}
+              {connected ? (
+                <button className="button secondary conn-btn" onClick={onChat}>Open chat <ArrowUpRight size={15}/></button>
+              ) : (
+                <button className="button secondary conn-btn" onClick={retry}><RefreshCw size={15}/> Retry</button>
+              )}
+            </div>
+
             {androidApp && (
-              <button className="button primary" type="button" onClick={() => setScannerOpen(true)}>
-                <QrCode size={15}/> Scan QR code
-              </button>
+              <details className="manual-host-details">
+                <summary>Enter address manually <ChevronDown size={14}/></summary>
+                <form className="manual-host-form" onSubmit={event => {
+                  event.preventDefault()
+                  handlePairInput(manualHost)
+                }}>
+                  <input value={manualHost} placeholder="https://192.168.1.10:8443" onChange={event => setManualHost(event.target.value)}/>
+                  <button className="button secondary conn-btn" type="submit">Connect</button>
+                </form>
+              </details>
             )}
-            {androidApp && session && (
-              <button className="button secondary" type="button" onClick={() => nativeBridge()?.raceRoute?.()}>
-                <RefreshCw size={15}/> Re-check route
-              </button>
-            )}
-            {canInstall && !windowsGuest && !androidApp && (
-              <button className="button primary" onClick={() => void promptInstall()}>
-                <Download size={15}/> Install Local Connect app
-              </button>
-            )}
-            {connected ? <button className="button primary" onClick={onChat}>Open chat <ArrowUpRight size={15}/></button> :
-              <button className="button secondary" onClick={retry}><RefreshCw size={15}/> Try again</button>}
-          </div>
-          {androidApp && session && (
-            <div className="host-row guest-route-row">
-              <span>Smart Route</span>
-              <span className={'route-pill ' + (connected ? (route === 'remote' ? 'remote' : 'lan') : 'offline')}>
-                <span className="host-status-dot" aria-hidden="true"/>
-                <span>{connected ? (route === 'remote' ? 'Remote' : 'LAN') : 'Offline'}{connected && rttMs !== null && rttMs !== undefined ? ` · ${rttMs} ms` : ''}</span>
-              </span>
-            </div>
+          </section>
+
+          {session && <SpeedTest connected={connected} owner={owner}/>}
+
+          {!androidApp && (
+            <section className="panel conn-card pairing-help">
+              <div className="panel-heading">
+                <span className="section-icon"><ShieldCheck size={18}/></span>
+                <div><h2>Certificate trust</h2><p>Trust the laptop HTTPS certificate once</p></div>
+              </div>
+              <div className="trust-options">
+                <div className="trust-option">
+                  <h3><Smartphone size={15}/> Android</h3>
+                  <p>Install under Settings → Security → CA certificate.</p>
+                  <a className="button secondary conn-btn" href="/api/certificate" download><Download size={14}/> Download certificate</a>
+                </div>
+              </div>
+            </section>
           )}
-          {androidApp && (
-            <details className="manual-host-details">
-              <summary>Enter server address manually <ChevronDown size={15}/></summary>
-              <form className="manual-host-form" onSubmit={event => {
-                event.preventDefault()
-                handlePairInput(manualHost)
-              }}>
-                <input value={manualHost} placeholder="https://192.168.1.10:8443" onChange={event => setManualHost(event.target.value)}/>
-                <button className="button secondary" type="submit">Connect</button>
-              </form>
-            </details>
-          )}
-        </section>}
-        {owner && <WindowsSettings/>}
-        {session && <SpeedTest connected={connected} owner={owner}/>}
-        {!androidApp && <section className="panel pairing-help">
-          <div className="panel-heading">
-            <span className="section-icon"><ShieldCheck size={20}/></span>
-            <div><h2>Trust this connection</h2><p>Windows and Android use the same HTTPS address. Each device trusts the laptop certificate once.</p></div>
-          </div>
-          <div className="trust-options">
-            <div className="trust-option">
-              <h3><Laptop size={16}/> Windows laptop</h3>
-              {windowsTrust === 'trusted' ? <p>Trusted by Windows. If another browser still shows a warning, open the address in Chrome or Edge.</p> :
-                canTrustWindows ? <p>Choose Trust on Windows and confirm the Windows prompt. Then reopen this address in Chrome or Edge.</p> :
-                  <p>Run <strong>Trust Local Transfer.cmd</strong> in the project folder on your laptop. Then reopen the address in Chrome or Edge.</p>}
-              {canTrustWindows && <button className="button secondary" onClick={() => void trustWindows()} disabled={trustBusy}>
-                {trustBusy ? <LoaderCircle className="spin" size={15}/> : <ShieldCheck size={15}/>}
-                {trustBusy ? 'Waiting for Windows…' : windowsTrust === 'trusted' ? 'Check Windows trust' : 'Trust on Windows'}
-              </button>}
-              {trustNotice && <p role="status">{trustNotice}</p>}
-            </div>
-            <div className="trust-option">
-              <h3><Smartphone size={16}/> Android phone</h3>
-              <p>Download to your phone, then choose <strong>Install a certificate → CA certificate</strong> in Android Settings. If Chrome blocks this page on your first visit, download from your laptop and transfer the file to your phone.</p>
-              <a className="button secondary" href="/api/certificate" download><Download size={15}/> Download Android certificate</a>
-            </div>
-          </div>
-          <details>
-            <summary>Troubleshoot the connection <ChevronDown size={15}/></summary>
-            <p>Use the server address shown on this page. Keep both devices on the same Wi-Fi and leave Local Connect running. For first-time Android setup, install the certificate before scanning a fresh QR code.</p>
-          </details>
-        </section>}
-      </div>
+        </div>
+      )}
+
       {(notice || status) && <p className="notice" role="status">{notice || status}</p>}
     </div>
+
     {scannerOpen && <QrScanner onScan={handlePairInput} onClose={() => setScannerOpen(false)}/>}
     <ConfirmDialog
       open={!!revokeTarget}

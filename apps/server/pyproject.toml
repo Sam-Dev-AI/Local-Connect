@@ -11,6 +11,8 @@ dependencies = [
     "tzdata>=2026.6",
     "pywebview>=5.3",
     "pystray>=0.19.5",
+    "psutil>=6,<8",
+    "pycaw>=20240210",
 ]
 
 [dependency-groups]

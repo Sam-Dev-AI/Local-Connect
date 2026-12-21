@@ -48,7 +48,9 @@ import javax.net.ssl.X509TrustManager;
 final class NativeHost {
     private static final String PREF_HOST_URL = "host_url";
     private static final String PREF_LAN_ORIGIN = "lan_origin";
+    private static final String PREF_DIRECT_LAN_ORIGIN = "direct_lan_origin";
     private static final String PREF_REMOTE_ORIGIN = "remote_origin";
+    private static final String PREF_CONNECTION_MODE = "connection_mode";
     private static final String PREF_HOST_PIN = "host_pin";
     private static final String PREF_HOST_ROOT = "host_root";
     private static final String PREF_SERVER_ID = "server_id";
@@ -76,6 +78,8 @@ final class NativeHost {
     private static volatile String pendingPairToken = "";
     private static volatile long lastDiscovery;
     private static volatile long lastRace;
+    private static final java.util.concurrent.atomic.AtomicInteger raceGen = new java.util.concurrent.atomic.AtomicInteger();
+    static volatile java.util.function.Consumer<RouteResult> onRouteUpgrade;
 
     static final class RouteResult {
         final String origin;
@@ -113,6 +117,34 @@ final class NativeHost {
 
     static String remoteOrigin() {
         return context == null ? "" : prefs().getString(PREF_REMOTE_ORIGIN, "");
+    }
+
+    static String directLanOrigin() {
+        return context == null ? "" : prefs().getString(PREF_DIRECT_LAN_ORIGIN, "");
+    }
+
+    static String connectionMode() {
+        if (context == null) return "auto";
+        String m = prefs().getString(PREF_CONNECTION_MODE, "auto");
+        if ("local".equals(m) || "global".equals(m) || "lan".equals(m)) return m;
+        return "auto";
+    }
+
+    static void setConnectionMode(Context owner, String mode) {
+        initialize(owner);
+        String clean = "auto";
+        if ("local".equals(mode) || "global".equals(mode) || "lan".equals(mode)) clean = mode;
+        prefs().edit().putString(PREF_CONNECTION_MODE, clean).apply();
+        raceGen.incrementAndGet();
+        lastRace = 0;
+    }
+
+    static boolean setDirectLanOrigin(Context owner, String rawUrl) {
+        initialize(owner);
+        String clean = normalizeOrigin(rawUrl);
+        if (clean.isEmpty() || !isAllowedHostUrl(clean) || isTailscaleUrl(clean)) return false;
+        prefs().edit().putString(PREF_DIRECT_LAN_ORIGIN, clean).apply();
+        return true;
     }
 
     static String serverId() {
@@ -282,9 +314,10 @@ final class NativeHost {
         String clean = normalizeOrigin(candidateOrigin);
         if (clean.isEmpty()) return false;
         String lan = normalizeOrigin(lanOrigin());
+        String directLan = normalizeOrigin(directLanOrigin());
         String remote = normalizeOrigin(remoteOrigin());
         String cur = normalizeOrigin(current(context, ""));
-        return clean.equals(lan) || clean.equals(remote) || clean.equals(cur);
+        return clean.equals(lan) || clean.equals(directLan) || clean.equals(remote) || clean.equals(cur);
     }
 
     static HttpURLConnection connect(String rawUrl, String cookie) throws Exception {
@@ -439,7 +472,37 @@ final class NativeHost {
         }
     }
 
+    private static Network findNetwork(Context owner, int transport, boolean excludeVpn) {
+        try {
+            ConnectivityManager cm = owner.getSystemService(ConnectivityManager.class);
+            if (cm == null) return null;
+            Network[] all = cm.getAllNetworks();
+            if (all == null) return null;
+            for (Network net : all) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null) continue;
+                if (excludeVpn && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                if (caps.hasTransport(transport)) return net;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static HttpsURLConnection openConnectionOnNetwork(URL url, Network net) throws IOException {
+        if (net != null) {
+            try {
+                java.net.URLConnection c = net.openConnection(url);
+                if (c instanceof HttpsURLConnection) return (HttpsURLConnection) c;
+            } catch (Exception ignored) {}
+        }
+        return (HttpsURLConnection) url.openConnection();
+    }
+
     private static RouteResult probeRoute(String candidate, String expectedRoute, int timeoutMs) {
+        return probeRouteOnNetwork(candidate, expectedRoute, timeoutMs, null);
+    }
+
+    private static RouteResult probeRouteOnNetwork(String candidate, String expectedRoute, int timeoutMs, Network boundNetwork) {
         if (candidate == null || candidate.isEmpty() || !isAllowedHostUrl(candidate)) return null;
         byte[] nonceBytes = new byte[12];
         RNG.nextBytes(nonceBytes);
@@ -454,12 +517,14 @@ final class NativeHost {
         HttpsURLConnection conn = null;
         try {
             String target = canVerifyProof ? (candidate + "/api/route/probe?nonce=" + nonce) : (candidate + "/health");
-            conn = (HttpsURLConnection) new URL(target).openConnection();
+            URL url = new URL(target);
+            conn = openConnectionOnNetwork(url, boundNetwork);
             if (!isTailscaleUrl(candidate)) {
                 if (pin().isEmpty()) return null;
                 conn.setSSLSocketFactory(contextFor(candidate).getSocketFactory());
             }
             if (canVerifyProof) applyAuth(conn, cookie);
+            conn.setRequestProperty("Connection", "keep-alive");
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
@@ -497,43 +562,109 @@ final class NativeHost {
         }
     }
 
+    private static void persistWinner(RouteResult winner) {
+        if (context == null || winner == null) return;
+        SharedPreferences.Editor editor = prefs().edit()
+                .putString(PREF_HOST_URL, winner.origin)
+                .putString(PREF_ACTIVE_ROUTE, winner.route)
+                .putInt(PREF_LAST_RTT, winner.rttMs);
+        if ("lan".equals(winner.route) && !isTailscaleUrl(winner.origin)) {
+            editor.putString(PREF_LAN_ORIGIN, winner.origin);
+        } else if ("remote".equals(winner.route)) {
+            editor.putString(PREF_REMOTE_ORIGIN, winner.origin);
+        }
+        editor.apply();
+    }
+
     static RouteResult raceRoutes(Context owner, boolean forceProbe) {
         initialize(owner);
         long now = SystemClock.elapsedRealtime();
-        if (!forceProbe && lastRace != 0 && now - lastRace < 800) {
+        if (!forceProbe && lastRace != 0 && now - lastRace < 400) {
             String cur = current(owner, "");
             return cur.isEmpty() ? null : new RouteResult(cur, activeRoute(), lastRttMs());
         }
         lastRace = now;
+        int myGen = raceGen.incrementAndGet();
 
+        String mode = connectionMode();
         String lan = normalizeOrigin(lanOrigin());
+        String directLan = normalizeOrigin(directLanOrigin());
         String remote = normalizeOrigin(remoteOrigin());
-        if (lan.isEmpty() && remote.isEmpty()) {
+        if (lan.isEmpty() && directLan.isEmpty() && remote.isEmpty()) {
             return null;
         }
 
         boolean onWifi = hasWifiOrEthernet(owner);
-        RouteResult winner;
+        Network wifiNet = findNetwork(owner, NetworkCapabilities.TRANSPORT_WIFI, true);
+        if (wifiNet == null) wifiNet = findNetwork(owner, NetworkCapabilities.TRANSPORT_ETHERNET, true);
+        Network cellNet = findNetwork(owner, NetworkCapabilities.TRANSPORT_CELLULAR, true);
+        Network vpnNet = findNetwork(owner, NetworkCapabilities.TRANSPORT_VPN, false);
+        Network remoteNet = vpnNet != null ? vpnNet : (onWifi ? null : cellNet);
+        RouteResult winner = null;
 
-        if (!onWifi && !remote.isEmpty()) {
-            // Cellular only: fire Tailscale immediately with zero wasted LAN timeout.
-            winner = probeRoute(remote, "remote", 3000);
+        if ("global".equals(mode)) {
+            if (!remote.isEmpty()) {
+                winner = probeRouteOnNetwork(remote, "remote", 2000, remoteNet);
+                if (winner == null && remoteNet != null) {
+                    winner = probeRouteOnNetwork(remote, "remote", 1500, null);
+                }
+            }
+        } else if ("local".equals(mode)) {
+            if (!lan.isEmpty()) {
+                winner = probeRouteOnNetwork(lan, "lan", 900, wifiNet);
+                if (winner == null && wifiNet != null) winner = probeRouteOnNetwork(lan, "lan", 700, null);
+            }
+            if (winner == null && discoveryKey() != null) {
+                String discovered = discover(owner, lan);
+                if (discovered != null && !discovered.isEmpty()) {
+                    winner = probeRoute(discovered, "lan", 900);
+                }
+            }
+        } else if ("lan".equals(mode)) {
+            if (!directLan.isEmpty()) {
+                winner = probeRoute(directLan, "lan", 900);
+            }
+            if (winner == null && !lan.isEmpty() && !lan.equals(directLan)) {
+                winner = probeRoute(lan, "lan", 700);
+            }
+            if (winner == null && discoveryKey() != null) {
+                String discovered = discover(owner, directLan.isEmpty() ? lan : directLan);
+                if (discovered != null && !discovered.isEmpty()) {
+                    prefs().edit().putString(PREF_DIRECT_LAN_ORIGIN, discovered).apply();
+                    winner = probeRoute(discovered, "lan", 900);
+                }
+            }
+        } else if (!onWifi && !remote.isEmpty()) {
+            // Auto mode on cellular only: bind directly to VPN/cellular so dead Wi-Fi sockets cannot stall us!
+            winner = probeRouteOnNetwork(remote, "remote", 1800, remoteNet);
+            if (winner == null && remoteNet != null) {
+                winner = probeRouteOnNetwork(remote, "remote", 1500, null);
+            }
         } else {
-            // Wi-Fi / Ethernet available: ALWAYS prefer LAN over Remote when LAN is reachable.
-            // Start Remote in parallel only after a 350ms head-start as a fast failover for away Wi-Fi.
+            // Auto mode (Happy Eyeballs v2): race Local (Wi-Fi/Direct LAN) AND Global (Tailscale) simultaneously.
+            String localTarget = !lan.isEmpty() ? lan : directLan;
             AtomicReference<RouteResult> lanResult = new AtomicReference<>();
             AtomicReference<RouteResult> remoteResult = new AtomicReference<>();
             CountDownLatch lanDone = new CountDownLatch(1);
             CountDownLatch remoteDone = new CountDownLatch(1);
-            boolean lanLaunched = !lan.isEmpty();
+            CountDownLatch firstWinner = new CountDownLatch(1);
+            boolean lanLaunched = !localTarget.isEmpty();
             boolean remoteLaunched = !remote.isEmpty();
+            final Network fWifiNet = wifiNet;
+            final Network fRemoteNet = remoteNet;
 
             if (lanLaunched) {
                 RACE_POOL.execute(() -> {
                     try {
-                        lanResult.set(probeRoute(lan, "lan", 900));
+                        RouteResult res = probeRouteOnNetwork(localTarget, "lan", 650, fWifiNet);
+                        if (res == null && !directLan.isEmpty() && !directLan.equals(localTarget)) {
+                            res = probeRoute(directLan, "lan", 500);
+                        }
+                        lanResult.set(res);
+                        if (res != null) firstWinner.countDown();
                     } finally {
                         lanDone.countDown();
+                        if (remoteDone.getCount() == 0) firstWinner.countDown();
                     }
                 });
             } else {
@@ -543,13 +674,15 @@ final class NativeHost {
             if (remoteLaunched) {
                 RACE_POOL.execute(() -> {
                     try {
-                        if (lanLaunched) {
-                            try { lanDone.await(350, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
-                            if (lanResult.get() != null) return;
+                        RouteResult res = probeRouteOnNetwork(remote, "remote", 1900, fRemoteNet);
+                        if (res == null && fRemoteNet != null) {
+                            res = probeRouteOnNetwork(remote, "remote", 1200, null);
                         }
-                        remoteResult.set(probeRoute(remote, "remote", 3000));
+                        remoteResult.set(res);
+                        if (res != null) firstWinner.countDown();
                     } finally {
                         remoteDone.countDown();
+                        if (lanDone.getCount() == 0) firstWinner.countDown();
                     }
                 });
             } else {
@@ -557,35 +690,71 @@ final class NativeHost {
             }
 
             try {
-                lanDone.await(1100, TimeUnit.MILLISECONDS);
+                firstWinner.await(2000, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
 
-            winner = lanResult.get();
-            if (winner == null && onWifi && discoveryKey() != null) {
-                String discovered = discover(owner, lan);
-                if (discovered != null && !discovered.isEmpty()) {
-                    winner = probeRoute(discovered, "lan", 1000);
+            RouteResult lanNow = lanResult.get();
+            RouteResult remoteNow = remoteResult.get();
+
+            if (lanNow != null) {
+                winner = lanNow;
+            } else if (remoteNow != null) {
+                // Tiny 80ms grace window so a fast home Wi-Fi LAN wins over Global without noticeable delay.
+                if (lanLaunched && onWifi && lanDone.getCount() > 0) {
+                    try { lanDone.await(80, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                    lanNow = lanResult.get();
                 }
-            }
-            if (winner == null && remoteLaunched) {
-                try {
-                    remoteDone.await(2500, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException ignored) {}
-                winner = remoteResult.get();
+                if (lanNow != null) {
+                    winner = lanNow;
+                } else {
+                    winner = remoteNow;
+                    if (onWifi && raceGen.get() == myGen) {
+                        RACE_POOL.execute(() -> {
+                            RouteResult upgraded = null;
+                            if (lanLaunched && lanDone.getCount() > 0) {
+                                try { lanDone.await(600, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                                upgraded = lanResult.get();
+                            }
+                            if (upgraded == null && raceGen.get() == myGen && discoveryKey() != null) {
+                                String discovered = discover(owner, localTarget);
+                                if (discovered != null && !discovered.isEmpty()) {
+                                    upgraded = probeRoute(discovered, "lan", 750);
+                                }
+                            }
+                            if (upgraded != null && raceGen.get() == myGen) {
+                                persistWinner(upgraded);
+                                java.util.function.Consumer<RouteResult> cb = onRouteUpgrade;
+                                if (cb != null) cb.accept(upgraded);
+                            }
+                        });
+                    }
+                }
+            } else {
+                if (lanLaunched) {
+                    try { lanDone.await(350, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                    winner = lanResult.get();
+                }
+                if (winner == null && remoteLaunched) {
+                    try { remoteDone.await(1100, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                    winner = remoteResult.get();
+                }
+                if (winner == null && onWifi && discoveryKey() != null && raceGen.get() == myGen) {
+                    String discovered = discover(owner, localTarget);
+                    if (discovered != null && !discovered.isEmpty()) {
+                        winner = probeRoute(discovered, "lan", 850);
+                    }
+                }
             }
         }
 
+        // Ignore stale race results superseded by a newer network change or mode switch!
+        if (raceGen.get() != myGen) {
+            String cur = current(owner, "");
+            return cur.isEmpty() ? winner : new RouteResult(cur, activeRoute(), lastRttMs());
+        }
+
         if (winner != null) {
-            SharedPreferences.Editor editor = prefs().edit()
-                    .putString(PREF_HOST_URL, winner.origin)
-                    .putString(PREF_ACTIVE_ROUTE, winner.route)
-                    .putInt(PREF_LAST_RTT, winner.rttMs);
-            if ("lan".equals(winner.route) && !isTailscaleUrl(winner.origin)) {
-                editor.putString(PREF_LAN_ORIGIN, winner.origin);
-            } else if ("remote".equals(winner.route)) {
-                editor.putString(PREF_REMOTE_ORIGIN, winner.origin);
-            }
-            editor.apply();
+            persistWinner(winner);
             return winner;
         }
         prefs().edit().putString(PREF_ACTIVE_ROUTE, "offline").putInt(PREF_LAST_RTT, -1).apply();

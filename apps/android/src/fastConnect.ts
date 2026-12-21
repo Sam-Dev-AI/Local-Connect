@@ -40,11 +40,17 @@ export function savedHostOrigin(): string | null {
 }
 
 export type RouteKind = 'lan' | 'remote' | 'offline'
+export type ConnectionMode = 'auto' | 'local' | 'global' | 'lan'
 
 export type NativeBridge = {
   verifiedOrigin?: () => string
   lanOrigin?: () => string
   remoteOrigin?: () => string
+  directLanOrigin?: () => string
+  connectionMode?: () => string
+  setConnectionMode?: (mode: ConnectionMode) => void
+  setDirectLanOrigin?: (origin: string) => boolean
+  detectLanHost?: () => void
   activeRoute?: () => string
   routeRttMs?: () => number
   bearerToken?: () => string
@@ -62,6 +68,12 @@ export type NativeBridge = {
   raceRoute?: () => void
   discoverHost?: (origin: string) => void
   tryHostAddress?: (origin: string) => void
+}
+
+export function getConnectionMode(): ConnectionMode {
+  const raw = nativeBridge()?.connectionMode?.()
+  if (raw === 'local' || raw === 'global' || raw === 'lan' || raw === 'auto') return raw
+  return 'auto'
 }
 
 export function nativeBridge(): NativeBridge | undefined {

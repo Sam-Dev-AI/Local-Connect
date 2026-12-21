@@ -33,6 +33,43 @@ public final class SharedFileProvider extends ContentProvider {
         return new File(sharedDir(context), sanitizeName(filename));
     }
 
+    static void pruneCache(Context context, File keepFile) {
+        try {
+            File dir = sharedDir(context);
+            File[] files = dir.listFiles();
+            if (files == null || files.length == 0) return;
+            long now = System.currentTimeMillis();
+            long maxAgeMs = 6L * 60 * 60 * 1000;
+            long maxTotalBytes = 150L * 1024 * 1024;
+            String keepName = keepFile != null ? keepFile.getName() : "";
+            long total = 0;
+            java.util.ArrayList<File> kept = new java.util.ArrayList<>();
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                if (f.getName().endsWith(".tmp") && now - f.lastModified() > 5L * 60 * 1000) {
+                    f.delete();
+                    continue;
+                }
+                if (!f.getName().equals(keepName) && now - f.lastModified() > maxAgeMs) {
+                    f.delete();
+                    continue;
+                }
+                total += f.length();
+                kept.add(f);
+            }
+            if (total > maxTotalBytes) {
+                kept.sort(java.util.Comparator.comparingLong(File::lastModified));
+                for (File f : kept) {
+                    if (total <= maxTotalBytes * 0.7) break;
+                    if (f.getName().equals(keepName)) continue;
+                    long len = f.length();
+                    if (f.delete()) total -= len;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     static Uri uriForFile(Context context, File file, String mime) {
         Uri.Builder builder = new Uri.Builder()
                 .scheme("content")

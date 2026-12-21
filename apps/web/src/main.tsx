@@ -1,7 +1,7 @@
 import {Suspense, lazy, useCallback, useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {AnimatePresence, MotionConfig, motion} from 'framer-motion'
-import {ArrowDownUp, Check, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
+import {ArrowDownUp, Check, ChevronDown, FolderOpen, Laptop, LoaderCircle, MessageSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, Plus, Search, Smartphone, Trash2, Wifi, X} from 'lucide-react'
 import {useDelivery} from './features/transfers/Delivery'
 import {AndroidUpdate} from './features/connection/AndroidUpdate'
 import {Chat} from './features/chat/Chat'
@@ -11,6 +11,7 @@ import {useDeviceArchive} from './features/library/useDeviceArchive'
 
 const Connection = lazy(() => import('./features/connection/Connection').then(m => ({default: m.Connection})))
 const Library = lazy(() => import('./features/library/Library').then(m => ({default: m.Library})))
+const PcControl = lazy(() => import('./features/pc-control/PcControl').then(m => ({default: m.PcControl})))
 import {useTimeline} from './features/chat/useTimeline'
 import {api, ApiError, type Session, type Thread} from './shared/api'
 import {clearPrivateStorage, readMessages, readMeta, savedSession, writeMeta} from './shared/storage'
@@ -18,9 +19,10 @@ import {isBundledAndroidApp, nativeBridge, probeWithTimeout, saveHostOrigin, sav
 import {useInstallPrompt} from './shared/useInstallPrompt'
 import './styles.css'
 
-type Page = 'chat' | 'connection' | 'library' | 'trash'
+type Page = 'chat' | 'pc' | 'connection' | 'library' | 'trash'
 const nav = [
   {id: 'chat', label: 'Chat', icon: MessageSquare},
+  {id: 'pc', label: 'PC Control', icon: MonitorSmartphone},
   {id: 'connection', label: 'Connection', icon: Wifi},
   {id: 'library', label: 'Library', icon: FolderOpen},
   {id: 'trash', label: 'Trash', icon: Trash2},
@@ -312,6 +314,11 @@ function SignedIn({session, onUnauthorized, initialPage}: {session: Session; onU
       <Chat timeline={timeline} session={session} mobile={mobile} timezone={timezone} active={page === 'chat'}
         notify={setToast} focus={focus} onFocused={onFocused} searchOpen={searchOpen && page === 'chat'}
         onSearchClose={() => setSearchOpen(false)} notificationFile={notificationFile} onOpenedNotification={() => setNotificationFile(null)}/>
+    </div>
+    <div className={'tab-panel' + (page === 'pc' ? ' active' : '')} aria-hidden={page !== 'pc'}>
+      <Suspense fallback={null}>
+        <PcControl session={session} connected={timeline.connected} route={timeline.route} rttMs={timeline.rttMs} active={page === 'pc'} notify={setToast}/>
+      </Suspense>
     </div>
     <div className={'tab-panel' + (page === 'connection' ? ' active' : '')} aria-hidden={page !== 'connection'}>
       <Suspense fallback={null}>

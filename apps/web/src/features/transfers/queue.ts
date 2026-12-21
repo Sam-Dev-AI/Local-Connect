@@ -290,6 +290,9 @@ export function useTransferQueue(
           if (message.attachment?.width && message.attachment?.height) {
             saveDims(message.attachment.id, message.attachment.width, message.attachment.height)
           }
+          if (message.attachment?.kind === 'photo') {
+            markPreviewDecoded(message.attachment.id)
+          }
           onComplete(message)
         }
       } catch {}

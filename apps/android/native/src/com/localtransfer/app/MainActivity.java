@@ -62,6 +62,11 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int PERM_REQ = 1002;
     private static final int CAMERA_PERM_REQ = 1003;
+    private static final int PC_UPLOAD_REQ = 1005;
+
+    private String pendingPcUploadReqId;
+    private String pendingPcUploadDir;
+    private volatile boolean pcUploadCancelled;
 
     private WebView webView;
     private ApkUpdater updater;
@@ -80,6 +85,7 @@ public class MainActivity extends Activity {
     private final java.util.concurrent.atomic.AtomicLong lastNetworkRace = new java.util.concurrent.atomic.AtomicLong();
     private volatile String lastTransportKey = "";
     private ConnectivityManager.NetworkCallback networkCallback;
+    private ConnectivityManager.NetworkCallback defaultNetworkCallback;
     private static final long MAX_PREVIEW_CACHE_BYTES = 150L * 1024 * 1024;
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -127,6 +133,10 @@ public class MainActivity extends Activity {
             }
         });
         registerNetworkResume();
+        NativeHost.onRouteUpgrade = this::emitRouteChange;
+        if (!NativeHost.pin().isEmpty()) {
+            triggerNetworkRace(true);
+        }
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -293,8 +303,90 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                if (uri != null && "GET".equalsIgnoreCase(request.getMethod())
-                        && uri.getPath() != null && uri.getPath().startsWith("/api/files/")) {
+                String reqMethod = request.getMethod();
+                String reqPath = uri != null ? uri.getPath() : null;
+                if (uri != null && reqPath != null
+                        && ("GET".equalsIgnoreCase(reqMethod) || "HEAD".equalsIgnoreCase(reqMethod))
+                        && (reqPath.equals("/api/pc/stream")
+                            || reqPath.equals("/api/pc/fs/preview")
+                            || reqPath.equals("/api/pc/fs/download")
+                            || reqPath.equals("/api/pc/fs/zip")
+                            || reqPath.equals("/api/pc/apps/icon"))
+                        && NativeHost.isAllowedHostUrl(uri.toString())) {
+                    HttpURLConnection conn = null;
+                    try {
+                        String fullUrl = uri.toString();
+                        String cookie = CookieManager.getInstance().getCookie(fullUrl);
+                        conn = openLocalConnection(fullUrl, cookie);
+                        conn.setRequestMethod(reqMethod.toUpperCase(java.util.Locale.ROOT));
+                        conn.setConnectTimeout(5000);
+                        conn.setReadTimeout(30000);
+                        Map<String, String> reqHeaders = request.getRequestHeaders();
+                        if (reqHeaders != null) {
+                            for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                                String k = entry.getKey();
+                                if (k == null || entry.getValue() == null) continue;
+                                if ("Range".equalsIgnoreCase(k)
+                                        || "If-Range".equalsIgnoreCase(k)
+                                        || "If-None-Match".equalsIgnoreCase(k)
+                                        || "Accept".equalsIgnoreCase(k)) {
+                                    conn.setRequestProperty(k, entry.getValue());
+                                }
+                            }
+                        }
+                        int code = conn.getResponseCode();
+                        String ct = conn.getContentType();
+                        String mime = ct != null ? ct.split(";")[0].trim() : "application/octet-stream";
+                        String reason = conn.getResponseMessage();
+                        if (reason == null || reason.isEmpty()) {
+                            if (code == 206) reason = "Partial Content";
+                            else if (code == 416) reason = "Range Not Satisfiable";
+                            else if (code == 404) reason = "Not Found";
+                            else if (code == 403) reason = "Forbidden";
+                            else if (code == 401) reason = "Unauthorized";
+                            else if (code == 415) reason = "Unsupported Media Type";
+                            else reason = "OK";
+                        }
+                        Map<String, String> respHeaders = new HashMap<>();
+                        respHeaders.put("Access-Control-Allow-Origin", APP_ORIGIN);
+                        respHeaders.put("Access-Control-Allow-Credentials", "true");
+                        respHeaders.put("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, Content-Disposition");
+                        for (String headerName : new String[]{
+                                "Accept-Ranges", "Content-Range", "Content-Length",
+                                "Content-Disposition", "ETag", "Cache-Control"
+                        }) {
+                            String hv = conn.getHeaderField(headerName);
+                            if (hv != null && !hv.isEmpty()) {
+                                respHeaders.put(headerName, hv);
+                            }
+                        }
+                        InputStream body;
+                        if ("HEAD".equalsIgnoreCase(reqMethod)) {
+                            conn.disconnect();
+                            body = new ByteArrayInputStream(new byte[0]);
+                        } else {
+                            body = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                            if (body == null) {
+                                conn.disconnect();
+                                body = new ByteArrayInputStream(new byte[0]);
+                            } else {
+                                final HttpURLConnection finalConn = conn;
+                                body = new java.io.FilterInputStream(body) {
+                                    @Override
+                                    public void close() throws java.io.IOException {
+                                        try { super.close(); } finally { finalConn.disconnect(); }
+                                    }
+                                };
+                            }
+                        }
+                        return new WebResourceResponse(mime, "UTF-8", code, reason, respHeaders, body);
+                    } catch (Exception ignored) {
+                        if (conn != null) conn.disconnect();
+                        return new WebResourceResponse("text/plain", "UTF-8", 502, "Bad Gateway", null, new ByteArrayInputStream(new byte[0]));
+                    }
+                }
+                if (uri != null && "GET".equalsIgnoreCase(reqMethod)
+                        && reqPath != null && reqPath.startsWith("/api/files/")) {
                     String path = uri.getPath();
                     boolean isPreview = path.endsWith("/preview");
                     File previewCacheFile = null;
@@ -566,6 +658,30 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (updater.onActivityResult(requestCode, resultCode)) return;
+        if (requestCode == PC_UPLOAD_REQ) {
+            String reqId = pendingPcUploadReqId;
+            String targetDir = pendingPcUploadDir;
+            pendingPcUploadReqId = null;
+            pendingPcUploadDir = null;
+            if (reqId == null || targetDir == null) return;
+            java.util.LinkedHashSet<Uri> selected = new java.util.LinkedHashSet<>();
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    ClipData clip = data.getClipData();
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri u = clip.getItemAt(i).getUri();
+                        if (u != null) selected.add(u);
+                    }
+                }
+                if (data.getData() != null) selected.add(data.getData());
+            }
+            if (selected.isEmpty()) {
+                emitPcUploadDone(reqId, 0, "");
+                return;
+            }
+            streamUrisToPc(reqId, targetDir, new java.util.ArrayList<>(selected));
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQ && fileCallback != null) {
             java.util.LinkedHashSet<Uri> selected = new java.util.LinkedHashSet<>();
             if (resultCode == RESULT_OK && data != null) {
@@ -766,6 +882,92 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> webView.evaluateJavascript(js, null));
     }
 
+    private void emitPcUploadProgress(String reqId, String filename, long loaded, long total) {
+        String js = "window.__ltPcUploadProgress && window.__ltPcUploadProgress("
+                + JSONObject.quote(reqId) + "," + JSONObject.quote(filename) + "," + loaded + "," + total + ");";
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
+    }
+
+    private void emitPcUploadDone(String reqId, int count, String error) {
+        String js = "window.__ltPcUploadDone && window.__ltPcUploadDone("
+                + JSONObject.quote(reqId) + "," + count + "," + JSONObject.quote(error == null ? "" : error) + ");";
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
+    }
+
+    private void streamUrisToPc(String reqId, String targetDir, java.util.List<Uri> uris) {
+        pcUploadCancelled = false;
+        ioPool.execute(() -> {
+            String origin = NativeHost.current(MainActivity.this, "");
+            if (origin == null || origin.isEmpty()) {
+                emitPcUploadDone(reqId, 0, "Not connected to host laptop");
+                return;
+            }
+            ContentResolver resolver = getContentResolver();
+            int uploaded = 0;
+            String lastError = "";
+            for (Uri uri : uris) {
+                if (pcUploadCancelled) break;
+                String name = "file";
+                long total = -1;
+                try (Cursor info = resolver.query(uri, new String[]{
+                        android.provider.OpenableColumns.DISPLAY_NAME,
+                        android.provider.OpenableColumns.SIZE}, null, null, null)) {
+                    if (info != null && info.moveToFirst()) {
+                        if (!info.isNull(0)) name = info.getString(0);
+                        if (!info.isNull(1)) total = info.getLong(1);
+                    }
+                } catch (Exception ignored) {}
+                String url = origin + "/api/pc/fs/upload?dir=" + Uri.encode(targetDir)
+                        + "&filename=" + Uri.encode(name) + "&conflict=rename";
+                HttpURLConnection conn = null;
+                try (InputStream in = resolver.openInputStream(uri)) {
+                    if (in == null) throw new IllegalStateException("Could not open selected file");
+                    String cookie = CookieManager.getInstance().getCookie(url);
+                    conn = openLocalConnection(url, cookie);
+                    conn.setRequestMethod("PUT");
+                    conn.setRequestProperty("Origin", APP_ORIGIN);
+                    conn.setRequestProperty("Content-Type", "application/octet-stream");
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(120000);
+                    conn.setDoOutput(true);
+                    if (total >= 0) conn.setFixedLengthStreamingMode(total);
+                    else conn.setChunkedStreamingMode(65536);
+
+                    long sent = 0;
+                    long lastEmit = 0;
+                    byte[] buf = new byte[65536];
+                    try (OutputStream out = conn.getOutputStream()) {
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            if (pcUploadCancelled) throw new java.io.IOException("Cancelled");
+                            out.write(buf, 0, read);
+                            sent += read;
+                            long now = android.os.SystemClock.elapsedRealtime();
+                            if (now - lastEmit >= 120) {
+                                lastEmit = now;
+                                emitPcUploadProgress(reqId, name, sent, Math.max(total, sent));
+                            }
+                        }
+                    }
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        uploaded++;
+                        emitPcUploadProgress(reqId, name, sent, Math.max(total, sent));
+                    } else {
+                        lastError = "Upload failed (HTTP " + code + ")";
+                    }
+                } catch (Exception e) {
+                    if (!pcUploadCancelled) {
+                        lastError = e.getMessage() == null ? "Upload failed" : e.getMessage();
+                    }
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+            emitPcUploadDone(reqId, uploaded, pcUploadCancelled ? "" : lastError);
+        });
+    }
+
     private void emitUpdateResult(String message) {
         String script = "window.dispatchEvent(new CustomEvent('lt:apk-update', {detail: " +
             JSONObject.quote(message) + "}))";
@@ -862,6 +1064,22 @@ public class MainActivity extends Activity {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build();
             cm.registerNetworkCallback(req, networkCallback);
+
+            // Also track default network handoffs (fires earlier on Android 12-16 when Wi-Fi toggles off!).
+            defaultNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    lastTransportKey = transportSignature();
+                    triggerNetworkRace(true);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    lastTransportKey = transportSignature();
+                    triggerNetworkRace(true);
+                }
+            };
+            cm.registerDefaultNetworkCallback(defaultNetworkCallback);
         } catch (Exception ignored) {}
     }
 
@@ -902,12 +1120,20 @@ public class MainActivity extends Activity {
         TransferService.onQueueChange = null;
         TransferService.onJobFinished = null;
         TransferService.onJobMessage = null;
+        NativeHost.onRouteUpgrade = null;
         if (networkCallback != null) {
             try {
                 ConnectivityManager cm = getSystemService(ConnectivityManager.class);
                 if (cm != null) cm.unregisterNetworkCallback(networkCallback);
             } catch (Exception ignored) {}
             networkCallback = null;
+        }
+        if (defaultNetworkCallback != null) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(defaultNetworkCallback);
+            } catch (Exception ignored) {}
+            defaultNetworkCallback = null;
         }
         ioPool.shutdownNow();
         network.shutdownNow();
@@ -947,6 +1173,54 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String remoteOrigin() {
             return NativeHost.remoteOrigin();
+        }
+
+        @JavascriptInterface
+        public String directLanOrigin() {
+            return NativeHost.directLanOrigin();
+        }
+
+        @JavascriptInterface
+        public String connectionMode() {
+            return NativeHost.connectionMode();
+        }
+
+        @JavascriptInterface
+        public void setConnectionMode(String mode) {
+            NativeHost.setConnectionMode(MainActivity.this, mode);
+            triggerNetworkRace(true);
+        }
+
+        @JavascriptInterface
+        public boolean setDirectLanOrigin(String origin) {
+            boolean ok = NativeHost.setDirectLanOrigin(MainActivity.this, origin);
+            if (ok) {
+                NativeHost.setConnectionMode(MainActivity.this, "lan");
+                triggerNetworkRace(true);
+            }
+            return ok;
+        }
+
+        @JavascriptInterface
+        public void detectLanHost() {
+            network.execute(() -> {
+                String found = NativeHost.discover(MainActivity.this, NativeHost.directLanOrigin());
+                if (found != null && !found.isEmpty()) {
+                    NativeHost.setDirectLanOrigin(MainActivity.this, found);
+                    NativeHost.setConnectionMode(MainActivity.this, "lan");
+                    NativeHost.RouteResult result = NativeHost.raceRoutes(MainActivity.this, true);
+                    emitRouteChange(result);
+                    runOnUiThread(() -> webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('lt:lan-detected',{detail:" + JSONObject.quote(found) + "}))",
+                        null
+                    ));
+                } else {
+                    runOnUiThread(() -> webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('lt:lan-detected',{detail:''}))",
+                        null
+                    ));
+                }
+            });
         }
 
         @JavascriptInterface
@@ -1263,21 +1537,24 @@ public class MainActivity extends Activity {
             String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
             String cookie = CookieManager.getInstance().getCookie(fullUrl);
             ioPool.execute(() -> {
+                HttpURLConnection conn = null;
                 try {
-                    HttpURLConnection conn = openLocalConnection(fullUrl, cookie);
-                    if (conn.getResponseCode() != 200) {
-                        conn.disconnect();
-                        emitGalleryCallback(reqId, "error", "Could not download file from host");
+                    conn = openLocalConnection(fullUrl, cookie);
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(120000);
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        emitGalleryCallback(reqId, "error", "Could not download file (HTTP " + code + ")");
                         return;
                     }
                     try (InputStream in = conn.getInputStream()) {
                         saveStreamToDownloads(in, filename, mime);
                         emitGalleryCallback(reqId, "saved", "");
-                    } finally {
-                        conn.disconnect();
                     }
                 } catch (Exception e) {
-                    emitGalleryCallback(reqId, "error", e.getMessage());
+                    emitGalleryCallback(reqId, "error", e.getMessage() == null ? "Download failed" : e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
             });
         }
@@ -1299,28 +1576,113 @@ public class MainActivity extends Activity {
 
         private File writeSharedFromStream(InputStream in, String filename) throws Exception {
             File outFile = SharedFileProvider.targetFile(MainActivity.this, filename);
-            try (OutputStream out = new java.io.FileOutputStream(outFile)) {
+            File tmpFile = new File(outFile.getParentFile(), outFile.getName() + "." + Thread.currentThread().getId() + ".tmp");
+            try (OutputStream out = new java.io.FileOutputStream(tmpFile)) {
                 byte[] buf = new byte[65536];
                 int read;
                 while ((read = in.read(buf)) != -1) out.write(buf, 0, read);
+            } catch (Exception e) {
+                tmpFile.delete();
+                throw e;
             }
+            if (outFile.exists()) outFile.delete();
+            if (!tmpFile.renameTo(outFile)) {
+                try (InputStream copyIn = new java.io.FileInputStream(tmpFile);
+                     OutputStream copyOut = new java.io.FileOutputStream(outFile)) {
+                    byte[] buf = new byte[65536];
+                    int read;
+                    while ((read = copyIn.read(buf)) != -1) copyOut.write(buf, 0, read);
+                } finally {
+                    tmpFile.delete();
+                }
+            }
+            outFile.setLastModified(System.currentTimeMillis());
+            SharedFileProvider.pruneCache(MainActivity.this, outFile);
             return outFile;
         }
 
-        private void launchFileChooser(File file, String filename, String mime, boolean share) {
-            String safeMime = (mime != null && !mime.isEmpty()) ? mime : "application/octet-stream";
+        private String resolveOpenMime(String filename, String providedMime) {
+            if (providedMime != null && !providedMime.isEmpty()
+                    && !"inode/directory".equalsIgnoreCase(providedMime)
+                    && !"application/octet-stream".equalsIgnoreCase(providedMime)) {
+                return providedMime;
+            }
+            String lower = filename == null ? "" : filename.toLowerCase(java.util.Locale.ROOT);
+            int dot = lower.lastIndexOf('.');
+            if (dot >= 0 && dot < lower.length() - 1) {
+                String ext = lower.substring(dot + 1);
+                String mapped = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                if (mapped != null && !mapped.isEmpty()) return mapped;
+                switch (ext) {
+                    case "md":
+                    case "markdown":
+                    case "log":
+                    case "ini":
+                    case "yaml":
+                    case "yml":
+                    case "toml":
+                    case "py":
+                    case "ts":
+                    case "tsx":
+                    case "js":
+                    case "jsx":
+                    case "sql":
+                    case "sh":
+                    case "ps1":
+                        return "text/plain";
+                    case "json":
+                        return "application/json";
+                    case "pdf":
+                        return "application/pdf";
+                    case "mkv":
+                        return "video/x-matroska";
+                    case "mov":
+                        return "video/quicktime";
+                    case "flac":
+                        return "audio/flac";
+                    case "zip":
+                        return "application/zip";
+                    case "7z":
+                        return "application/x-7z-compressed";
+                    case "rar":
+                        return "application/vnd.rar";
+                    default:
+                        break;
+                }
+            }
+            String guessed = java.net.URLConnection.guessContentTypeFromName(filename);
+            if (guessed != null && !guessed.isEmpty()) return guessed;
+            return (providedMime != null && !providedMime.isEmpty() && !"inode/directory".equalsIgnoreCase(providedMime))
+                    ? providedMime : "application/octet-stream";
+        }
+
+        private void launchFileChooser(String reqId, File file, String filename, String mime, boolean share) {
+            String safeMime = resolveOpenMime(filename, mime);
             Uri contentUri = SharedFileProvider.uriForFile(MainActivity.this, file, safeMime);
             runOnUiThread(() -> {
-                Intent intent = new Intent(share ? Intent.ACTION_SEND : Intent.ACTION_VIEW);
-                if (share) {
-                    intent.setType(safeMime);
-                    intent.putExtra(Intent.EXTRA_STREAM, contentUri);
-                    intent.setClipData(ClipData.newRawUri(filename, contentUri));
-                } else {
-                    intent.setDataAndType(contentUri, safeMime);
+                try {
+                    Intent intent = new Intent(share ? Intent.ACTION_SEND : Intent.ACTION_VIEW);
+                    ClipData clip = ClipData.newRawUri(filename, contentUri);
+                    if (share) {
+                        intent.setType(safeMime);
+                        intent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                        intent.putExtra(Intent.EXTRA_TITLE, filename);
+                    } else {
+                        intent.setDataAndType(contentUri, safeMime);
+                    }
+                    intent.setClipData(clip);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                    Intent chooser = Intent.createChooser(intent, share ? "Share with" : "Open with");
+                    chooser.setClipData(clip);
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(chooser);
+                    emitGalleryCallback(reqId, "saved", "");
+                } catch (android.content.ActivityNotFoundException e) {
+                    emitGalleryCallback(reqId, "error", "No app installed to open this file");
+                } catch (Exception e) {
+                    emitGalleryCallback(reqId, "error", e.getMessage() == null ? "Could not open file" : e.getMessage());
                 }
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                startActivity(Intent.createChooser(intent, share ? "Share with" : "Open with"));
             });
         }
 
@@ -1329,22 +1691,28 @@ public class MainActivity extends Activity {
             String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
             String cookie = CookieManager.getInstance().getCookie(fullUrl);
             ioPool.execute(() -> {
+                HttpURLConnection conn = null;
                 try {
-                    HttpURLConnection conn = openLocalConnection(fullUrl, cookie);
-                    if (conn.getResponseCode() != 200) {
-                        conn.disconnect();
-                        emitGalleryCallback(reqId, "error", "Could not download file from host");
+                    conn = openLocalConnection(fullUrl, cookie);
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(120000);
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        emitGalleryCallback(reqId, "error", "Could not download file (HTTP " + code + ")");
                         return;
                     }
+                    String ct = conn.getContentType();
+                    String respMime = ct != null ? ct.split(";")[0].trim() : "";
+                    String effectiveMime = (mime != null && !mime.isEmpty() && !"application/octet-stream".equalsIgnoreCase(mime))
+                            ? mime : respMime;
                     try (InputStream in = conn.getInputStream()) {
                         File file = writeSharedFromStream(in, filename);
-                        launchFileChooser(file, filename, mime, share);
-                        emitGalleryCallback(reqId, "saved", "");
-                    } finally {
-                        conn.disconnect();
+                        launchFileChooser(reqId, file, filename, effectiveMime, share);
                     }
                 } catch (Exception e) {
-                    emitGalleryCallback(reqId, "error", e.getMessage());
+                    emitGalleryCallback(reqId, "error", e.getMessage() == null ? "Transfer failed" : e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
             });
         }
@@ -1355,8 +1723,7 @@ public class MainActivity extends Activity {
                     byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
                     try (InputStream in = new ByteArrayInputStream(bytes)) {
                         File file = writeSharedFromStream(in, filename);
-                        launchFileChooser(file, filename, mime, share);
-                        emitGalleryCallback(reqId, "saved", "");
+                        launchFileChooser(reqId, file, filename, mime, share);
                     }
                 } catch (Exception e) {
                     emitGalleryCallback(reqId, "error", e.getMessage());
@@ -1375,6 +1742,78 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void sharePostUrl(String reqId, String fullOrRelativeUrl, String jsonBody, String filename, String mime) {
+            String saved = NativeHost.current(MainActivity.this, "");
+            String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
+            String cookie = CookieManager.getInstance().getCookie(fullUrl);
+            ioPool.execute(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    conn = openLocalConnection(fullUrl, cookie);
+                    conn.setRequestMethod("POST");
+                    conn.setRequestProperty("Origin", APP_ORIGIN);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(120000);
+                    conn.setDoOutput(true);
+                    byte[] outBytes = jsonBody.getBytes("UTF-8");
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(outBytes);
+                    }
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        emitGalleryCallback(reqId, "error", "Could not prepare archive (HTTP " + code + ")");
+                        return;
+                    }
+                    try (InputStream in = conn.getInputStream()) {
+                        File file = writeSharedFromStream(in, filename);
+                        launchFileChooser(reqId, file, filename, mime, true);
+                    }
+                } catch (Exception e) {
+                    emitGalleryCallback(reqId, "error", e.getMessage() == null ? "Share failed" : e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void savePostUrlToDownloads(String reqId, String fullOrRelativeUrl, String jsonBody, String filename, String mime) {
+            String saved = NativeHost.current(MainActivity.this, "");
+            String fullUrl = fullOrRelativeUrl.startsWith("http") ? fullOrRelativeUrl : saved + fullOrRelativeUrl;
+            String cookie = CookieManager.getInstance().getCookie(fullUrl);
+            ioPool.execute(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    conn = openLocalConnection(fullUrl, cookie);
+                    conn.setRequestMethod("POST");
+                    conn.setRequestProperty("Origin", APP_ORIGIN);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(120000);
+                    conn.setDoOutput(true);
+                    byte[] outBytes = jsonBody.getBytes("UTF-8");
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(outBytes);
+                    }
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        emitGalleryCallback(reqId, "error", "Could not prepare archive (HTTP " + code + ")");
+                        return;
+                    }
+                    try (InputStream in = conn.getInputStream()) {
+                        saveStreamToDownloads(in, filename, mime);
+                        emitGalleryCallback(reqId, "saved", "");
+                    }
+                } catch (Exception e) {
+                    emitGalleryCallback(reqId, "error", e.getMessage() == null ? "Download failed" : e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void shareFile(String reqId, String fullOrRelativeUrl, String filename, String mime) {
             handleRemoteFileAction(reqId, fullOrRelativeUrl, filename, mime, true);
         }
@@ -1389,6 +1828,45 @@ public class MainActivity extends Activity {
             String data = pendingShareJson;
             pendingShareJson = null;
             return data == null ? "" : data;
+        }
+
+        @JavascriptInterface
+        public void pickAndUploadToPc(String reqId, String targetDir) {
+            runOnUiThread(() -> {
+                pendingPcUploadReqId = reqId;
+                pendingPcUploadDir = targetDir;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(Intent.createChooser(intent, "Upload to PC"), PC_UPLOAD_REQ);
+                } catch (Exception e) {
+                    pendingPcUploadReqId = null;
+                    pendingPcUploadDir = null;
+                    emitPcUploadDone(reqId, 0, "Could not open file picker");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelPcUpload() {
+            pcUploadCancelled = true;
+        }
+
+        @JavascriptInterface
+        public String readClipboardText() {
+            try {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm == null || !cm.hasPrimaryClip()) return "";
+                ClipData clip = cm.getPrimaryClip();
+                if (clip == null || clip.getItemCount() == 0) return "";
+                CharSequence cs = clip.getItemAt(0).coerceToText(MainActivity.this);
+                return cs == null ? "" : cs.toString();
+            } catch (Exception ignored) {
+                return "";
+            }
         }
 
         @JavascriptInterface
